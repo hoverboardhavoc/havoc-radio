@@ -19,6 +19,7 @@
 #include "freertos/timers.h"
 #include "gfx.h"
 #include "guide.h"
+#include "heap_wait.h"
 #include "i18n_json.h"
 #include "i18n_strings.h"
 #include "lwip/sockets.h"
@@ -40,6 +41,34 @@ namespace {
 const char* TAG = "web";
 httpd_handle_t s_server;
 const char* s_version = "";
+
+// Makes the socket's close a reset: with linger on and a zero timeout, lwIP frees its unsent data at once instead of
+// keeping it for the retransmissions.
+void resetOnClose(int fd) {
+    const linger off = {1, 0};
+    setsockopt(fd, SOL_SOCKET, SO_LINGER, &off, sizeof off);
+}
+
+// Every response body the server task sends goes through here, whole or as one chunk (data null for a chunked
+// response's end). A send of more than heap::kSmall bytes first waits while the free heap is low (heap_wait.h):
+// each send leaves up to TCP_SND_BUF in flight until the client acknowledges it, and the task goes on to the next
+// request. When the heap stays low for the whole wait, nothing is sent: the handler fails and the server closes the
+// connection with a reset. The event push does not wait; it skips (Streams::push).
+esp_err_t respond(httpd_req_t* req, const char* data, size_t len, bool chunk = false) {
+    uint32_t waited = 0;
+    heap::Act a;
+    while ((a = heap::act(len, esp_get_free_heap_size(), waited)) == heap::Act::Wait) {
+        vTaskDelay(pdMS_TO_TICKS(heap::kStepMs));
+        waited += heap::kStepMs;
+    }
+    if (a == heap::Act::Close) {
+        ESP_LOGW(TAG, "%u B not sent with %u B free after %u ms, connection reset", static_cast<unsigned>(len),
+                 static_cast<unsigned>(esp_get_free_heap_size()), static_cast<unsigned>(waited));
+        resetOnClose(httpd_req_to_sockfd(req));
+        return ESP_FAIL;
+    }
+    return chunk ? httpd_resp_send_chunk(req, data, len) : httpd_resp_send(req, data, len);
+}
 
 // ---- JSON output ----
 
@@ -65,6 +94,15 @@ public:
                 raw("%c", c);
         }
         raw("\"");
+    }
+    // The bytes str(s) writes.
+    static size_t strLen(const char* s) {
+        size_t n = 2;
+        for (; *s; s++) {
+            const unsigned char c = static_cast<unsigned char>(*s);
+            n += c == '"' || c == '\\' ? 2 : c < 0x20 ? 6 : 1;
+        }
+        return n;
     }
     // A 64-bit number, or null when negative; the SDK's printf has no %lld.
     void ms(int64_t v) {
@@ -121,10 +159,12 @@ void guideJson(const guide::Hits& h, bool am, void* arg) {
     Json& j = o->j;
     if (!am) return j.raw("null");
     j.raw("[");
-    // The longest entry: three 64-byte strings, each escaped to at most twice its length, and the fields.
-    constexpr size_t kEntryMax = 3 * 2 * guide::kStrMax + 160;
-    for (int i = 0; i < h.n && j.room() > kEntryMax + o->reserve; i++) {
+    // An entry's fields besides its three strings take at most this many bytes.
+    constexpr size_t kFieldsMax = 112;
+    for (int i = 0; i < h.n; i++) {
         const guide::Hit& e = h.hit[i];
+        if (j.room() < kFieldsMax + Json::strLen(e.name) + Json::strLen(e.lang) + Json::strLen(e.target) + o->reserve)
+            break;
         j.raw("%s{\"name\":", i ? "," : "");
         j.str(e.name);
         j.raw(",\"start\":%u,\"end\":%u,\"days\":%u,\"irregular\":%s,\"language\":", e.e.start, e.e.end,
@@ -137,7 +177,53 @@ void guideJson(const guide::Hits& h, bool am, void* arg) {
     j.raw("]");
 }
 
-void stateJson(Json& j, bool full) {
+// The guide scan: null before the first since power-up, else its scope, the band scanned (null for Scan all), whether
+// it runs, the counts, the frequency being measured while it runs, and the results strongest first with their names.
+// A result that would not leave `reserve` bytes for the rest of the state is left out.
+void scanJson(Json& j, size_t reserve) {
+    scan::State sc;
+    radio::scanState(sc);
+    if (sc.phase == scan::Phase::None) return j.raw("null");
+    j.raw("{\"scope\":\"%s\",\"band\":", sc.scope == scan::Scope::Band ? "band" : "all");
+    if (sc.band >= 0 && sc.band < radio::kBandCount)
+        j.str(radio::kBands[sc.band].name);
+    else
+        j.raw("null");
+    const bool running = sc.phase == scan::Phase::Running;
+    j.raw(",\"running\":%s,\"done\":%u,\"total\":%u,\"khz\":", running ? "true" : "false",
+          static_cast<unsigned>(sc.done), static_cast<unsigned>(sc.total));
+    // The frequency being measured, as the scanning screen shows it: none before the first or once stopped.
+    if (running && sc.khz)
+        j.raw("%u", static_cast<unsigned>(sc.khz));
+    else
+        j.raw("null");
+    j.raw(",\"results\":[");
+    // A result's fields besides its name take at most this many bytes.
+    constexpr size_t kFieldsMax = 48;
+    char name[guide::kStrMax + 1];
+    for (int i = 0; i < sc.results.n; i++) {
+        const scan::Result& r = sc.results.r[i];
+        guide::stringOf(sc.generation, r.name, name);
+        if (j.room() < kFieldsMax + Json::strLen(name) + reserve) break;
+        j.raw("%s{\"khz\":%u,\"rssi\":%u,\"snr\":%u,\"name\":", i ? "," : "", static_cast<unsigned>(r.khz),
+              static_cast<unsigned>(r.rssi), static_cast<unsigned>(r.snr));
+        j.str(name);
+        j.raw("}");
+    }
+    j.raw("]}");
+}
+
+// What a state carries besides the radio's settings: GET /api/state everything; the setters' answers the guide and the
+// scan; the 500 ms event neither, since the guide and the scan go as their own events.
+enum class Fields { Event, Answer, Full };
+
+// The guide event's and the answers' `guide`: the entries for the tuned frequency, leaving `reserve` bytes.
+void guideField(Json& j, size_t reserve) {
+    GuideOut out{j, reserve};
+    guide::withHits(guideJson, &out);
+}
+
+void stateJson(Json& j, Fields fields) {
     radio::State s;
     radio::snapshot(s);
     const radio::Live live = radio::live();
@@ -182,10 +268,14 @@ void stateJson(Json& j, bool full) {
     j.ms(now.lastSyncMs);
     j.raw(",\"sync\":%s,\"server\":", s.timeSync ? "true" : "false");
     j.str(s.ntpServer);
-    j.raw("},\"guide\":");
-    GuideOut out{j, 320};
-    guide::withHits(guideJson, &out);
-    if (full) {
+    j.raw("}");
+    if (fields != Fields::Event) {
+        j.raw(",\"scan\":");
+        scanJson(j, 400);
+        j.raw(",\"guide\":");
+        guideField(j, 320);
+    }
+    if (fields == Fields::Full) {
         j.raw(",\"bands\":[");
         for (int i = 0; i < radio::kBandCount; i++) j.raw("%s\"%s\"", i ? "," : "", radio::kBands[i].name);
         j.raw("]");
@@ -214,20 +304,22 @@ cJSON* body(httpd_req_t* req) {
 constexpr size_t kJsonCap = 4864;
 char* s_json;
 
+esp_err_t busy(httpd_req_t* req) {
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    return respond(req, "busy", 4);
+}
+
 esp_err_t sendState(httpd_req_t* req, bool full) {
-    if (!s_json) {
-        httpd_resp_set_status(req, "503 Service Unavailable");
-        return httpd_resp_send(req, "busy", 4);
-    }
+    if (!s_json) return busy(req);
     Json j(s_json, kJsonCap);
-    stateJson(j, full);
+    stateJson(j, full ? Fields::Full : Fields::Answer);
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, j.c_str(), j.size());
+    return respond(req, j.c_str(), j.size());
 }
 
 esp_err_t badRequest(httpd_req_t* req) {
     httpd_resp_set_status(req, "400 Bad Request");
-    return httpd_resp_send(req, "bad request", 11);
+    return respond(req, "bad request", 11);
 }
 
 void apply(radio::Cmd c, int32_t v) {
@@ -247,15 +339,22 @@ const char* text(const cJSON* o, const char* key) {
 
 // ---- handlers ----
 
+// In chunks of one send buffer, so each waits for memory on its own.
 esp_err_t getPage(httpd_req_t* req) {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, page_start, page_end - page_start - 1);
+    constexpr size_t kPiece = TCP_SND_BUF;
+    const size_t len = page_end - page_start - 1;
+    for (size_t at = 0; at < len; at += kPiece) {
+        const size_t n = len - at < kPiece ? len - at : kPiece;
+        if (respond(req, page_start + at, n, true) != ESP_OK) return ESP_FAIL;
+    }
+    return respond(req, nullptr, 0, true);
 }
 
 esp_err_t getState(httpd_req_t* req) { return sendState(req, true); }
 
 bool sendChunk(void* req, const char* data, size_t len) {
-    return httpd_resp_send_chunk(static_cast<httpd_req_t*>(req), data, len) == ESP_OK;
+    return respond(static_cast<httpd_req_t*>(req), data, len, true) == ESP_OK;
 }
 
 esp_err_t getStrings(httpd_req_t* req) {
@@ -263,7 +362,7 @@ esp_err_t getStrings(httpd_req_t* req) {
     radio::snapshot(s);
     httpd_resp_set_type(req, "application/json; charset=utf-8");
     if (!i18n::writeJson(s.lang, sendChunk, req)) return ESP_FAIL;
-    return httpd_resp_send_chunk(req, nullptr, 0);
+    return respond(req, nullptr, 0, true);
 }
 
 // One handler for the simple setters; the URI picks the field.
@@ -362,7 +461,7 @@ esp_err_t getRdsGroups(httpd_req_t* req) {
         std::free(raw);
         std::free(out);
         httpd_resp_set_status(req, "503 Service Unavailable");
-        return httpd_resp_send(req, "busy", 4);
+        return respond(req, "busy", 4);
     }
     const int n = radio::rdsGroups(raw, rds::Ring::kLen);
     size_t len = std::strlen(std::strcpy(out, "{\"groups\":["));
@@ -373,7 +472,7 @@ esp_err_t getRdsGroups(httpd_req_t* req) {
     }
     len += std::sprintf(out + len, "\n]}\n");
     httpd_resp_set_type(req, "application/json");
-    const esp_err_t r = httpd_resp_send(req, out, len);
+    const esp_err_t r = respond(req, out, len);
     std::free(raw);
     std::free(out);
     return r;
@@ -420,10 +519,54 @@ esp_err_t postTime(httpd_req_t* req) {
     return ok ? sendState(req, false) : badRequest(req);
 }
 
+// ---- the guide scan ----
+
+esp_err_t scanFail(httpd_req_t* req, const char* status, const char* error) {
+    char b[64];
+    const int n = snprintf(b, sizeof b, "{\"error\":\"%s\"}", error);
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json");
+    return respond(req, b, n);
+}
+
+// The scan object, the answer to POST and DELETE /api/scan.
+esp_err_t sendScan(httpd_req_t* req) {
+    if (!s_json) return busy(req);
+    Json j(s_json, kJsonCap);
+    scanJson(j, 0);
+    httpd_resp_set_type(req, "application/json");
+    return respond(req, j.c_str(), j.size());
+}
+
+// {"scope": "band" | "all"}: starts a scan, answered with the scan object; 409 while one runs, in FM or (for the band)
+// outside a band, 400 without a guide.
+esp_err_t postScan(httpd_req_t* req) {
+    cJSON* o = body(req);
+    if (!o) return badRequest(req);
+    const char* scope = text(o, "scope");
+    const bool band = scope && !std::strcmp(scope, "band"), all = scope && !std::strcmp(scope, "all");
+    cJSON_Delete(o);
+    if (!band && !all) return badRequest(req);
+    if (!guide::info().valid) return scanFail(req, "400 Bad Request", "no guide");
+    switch (radio::startScan(band ? scan::Scope::Band : scan::Scope::All, clk::now().utcMs)) {
+        case radio::ScanStart::Ok: return sendScan(req);
+        case radio::ScanStart::Busy: return scanFail(req, "409 Conflict", "scan running");
+        case radio::ScanStart::NotAm: return scanFail(req, "409 Conflict", "not in AM, LSB or USB");
+        case radio::ScanStart::NoBand: return scanFail(req, "409 Conflict", "not in a band");
+    }
+    return badRequest(req);
+}
+
+// Stops the scan running, with its results so far.
+esp_err_t delScan(httpd_req_t* req) {
+    radio::stopScan(false);
+    return sendScan(req);
+}
+
 // ---- server-sent events ----
 
 // The open streams, touched only in the server task: the events handler, the push and the close callback.
-Streams s_streams;
+Streams s_streams{TCP_SND_BUF};
 // A send to a stream waits at most this long; a send that does not finish in that time closes the stream.
 constexpr int kStreamSendTimeoutMs = 200;
 constexpr int kPushIntervalMs = 500;
@@ -434,11 +577,9 @@ bool sendChunk(int fd, const char* data, size_t n) {
     return send(fd, head, h, 0) == h && send(fd, data, n, 0) == static_cast<int>(n) && send(fd, "\r\n", 2, 0) == 2;
 }
 
-// Closes a stream at once. With linger on and a zero timeout, lwIP resets the connection and frees its unsent data
-// instead of keeping it for the retransmissions. The server closes the socket, so its sessions and onClose agree.
+// Closes a stream at once, with a reset. The server closes the socket, so its sessions and onClose agree.
 void dropStream(int fd, void* = nullptr) {
-    const linger off = {1, 0};
-    setsockopt(fd, SOL_SOCKET, SO_LINGER, &off, sizeof off);
+    resetOnClose(fd);
     const esp_err_t r = httpd_sess_trigger_close(s_server, fd);
     ESP_LOGI(TAG, "event stream %d closed%s", fd, r == ESP_OK ? "" : ", close not queued");
 }
@@ -448,37 +589,89 @@ esp_err_t getEvents(httpd_req_t* req) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
     if (s_streams.full()) {
         httpd_resp_set_status(req, "503 Service Unavailable");
-        return httpd_resp_send(req, "busy", 4);
+        return respond(req, "busy", 4);
     }
     const int fd = httpd_req_to_sockfd(req);
     const timeval wait = {0, kStreamSendTimeoutMs * 1000};
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof wait);
     // The first chunk sends the headers; later events go out as further chunks on the same socket.
     const char hello[] = "retry: 2000\n\n";
-    if (httpd_resp_send_chunk(req, hello, sizeof hello - 1) != ESP_OK) return ESP_FAIL;
+    if (respond(req, hello, sizeof hello - 1, true) != ESP_OK) return ESP_FAIL;
     s_streams.add(fd);
     return ESP_OK;
 }
 
-// An event goes only to a stream that can take it now: lwIP calls a socket writable once all its earlier data is
-// acknowledged. Otherwise the stream skips this push.
-Streams::Send sendEvent(int fd, void* arg) {
-    const Json* j = static_cast<const Json*>(arg);
-    fd_set writable;
-    FD_ZERO(&writable);
-    FD_SET(fd, &writable);
-    timeval now = {0, 0};
-    if (select(fd + 1, nullptr, &writable, nullptr, &now) != 1) return Streams::Send::Skipped;
-    return sendChunk(fd, j->c_str(), j->size()) ? Streams::Send::Sent : Streams::Send::Failed;
-}
+// The chunk around an event: its length in hex (3 digits under 4 KB) with CRLF, and the CRLF after it.
+constexpr size_t kChunkFraming = 7;
+// An event's text at most, so that with its chunk framing it stays under TCP_SND_BUF.
+constexpr size_t kEventCap = TCP_SND_BUF - kChunkFraming;
+static_assert(kEventCap <= kJsonCap, "an event fits the JSON buffer");
+
+// The push's network side: each event built in s_json, sent to a stream only when it can take it now (lwIP calls a
+// socket writable once all its earlier data is acknowledged). A stream sent an event counts as used, so the server's
+// LRU purge takes a stalled stream or an idle connection before a live stream.
+class EventOut : public Streams::Out {
+public:
+    bool writable(int fd) override {
+        fd_set w;
+        FD_ZERO(&w);
+        FD_SET(fd, &w);
+        timeval now = {0, 0};
+        return select(fd + 1, nullptr, &w, nullptr, &now) == 1;
+    }
+    size_t build(uint8_t event) override {
+        // The state is never cut: many presets with long RDS texts take it over TCP_SND_BUF, and then it goes
+        // alone. The guide and the scan leave out the entries and results that do not fit.
+        j_ = Json(s_json, event == Streams::kState ? kJsonCap : kEventCap);
+        if (event == Streams::kState) {
+            j_.raw("event: state\ndata: ");
+            stateJson(j_, Fields::Event);
+        } else if (event == Streams::kGuide) {
+            j_.raw("event: guide\ndata: {\"guide\":");
+            guideField(j_, 8);
+            j_.raw("}");
+        } else {
+            j_.raw("event: scan\ndata: ");
+            scanJson(j_, 8);
+        }
+        j_.raw("\n\n");
+        // The largest of each kind since boot, for the bench.
+        size_t& largest = largest_[event >> 1];
+        if (j_.size() > largest) {
+            largest = j_.size();
+            const char* name = event == Streams::kState ? "state" : event == Streams::kGuide ? "guide" : "scan";
+            ESP_LOGI(TAG, "largest %s event: %u B", name, static_cast<unsigned>(largest));
+        }
+        return j_.size() + kChunkFraming;
+    }
+    bool send(int fd) override {
+        if (!sendChunk(fd, j_.c_str(), j_.size())) return false;
+        httpd_sess_update_lru_counter(s_server, fd);
+        return true;
+    }
+    void close(int fd) override { dropStream(fd); }
+    uint32_t freeHeap() override { return esp_get_free_heap_size(); }
+
+private:
+    Json j_{s_json, kEventCap};
+    static size_t largest_[3];
+};
+size_t EventOut::largest_[3];
+
+// The tuned frequency's guide entries and the scan as their last push saw them.
+uint32_t s_guideSeen, s_scanSeen;
 
 void pushEvents(void*) {
     if (!s_json || !s_streams.count()) return;
-    Json j(s_json, kJsonCap);
-    j.raw("event: state\ndata: ");
-    stateJson(j, false);
-    j.raw("\n\n");
-    s_streams.push(sendEvent, dropStream, &j);
+    uint8_t changed = Streams::kState;
+    const uint32_t guideNow = guide::hitsVersion(), scanNow = radio::scanVersion();
+    if (guideNow != s_guideSeen) changed |= Streams::kGuide;
+    if (scanNow != s_scanSeen) changed |= Streams::kScan;
+    s_guideSeen = guideNow;
+    s_scanSeen = scanNow;
+    s_streams.mark(changed);
+    EventOut out;
+    s_streams.push(out);
 }
 
 void onClose(httpd_handle_t, int fd) {
@@ -486,7 +679,8 @@ void onClose(httpd_handle_t, int fd) {
     close(fd);
 }
 
-// Twice a second: state with RSSI/SNR to every open event stream, sent from the server task. The push is queued
+// Twice a second: the state with RSSI/SNR to every open event stream, and the guide and the scan when they changed,
+// sent from the server task. The push is queued
 // from this task rather than a timer, so the timer task never waits on lwIP.
 void sseTask(void*) {
     for (;;) {
@@ -530,7 +724,7 @@ esp_err_t sendGuide(httpd_req_t* req) {
               static_cast<unsigned>(i.entries), static_cast<unsigned>(i.length), sha, when, last);
     }
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, j.c_str(), j.size());
+    return respond(req, j.c_str(), j.size());
 }
 
 esp_err_t getGuide(httpd_req_t* req) { return sendGuide(req); }
@@ -546,7 +740,7 @@ esp_err_t requestDownload(httpd_req_t* req, download::Request r) {
     const int status = download::requestUpdate(r, ni.saved, body, sizeof body);
     httpd_resp_set_status(req, status == 202 ? "202 Accepted" : "409 Conflict");
     httpd_resp_set_type(req, "application/json");
-    const esp_err_t e = httpd_resp_send(req, body, std::strlen(body));
+    const esp_err_t e = respond(req, body, std::strlen(body));
     if (status == 202) s_restart = true;
     return e;
 }
@@ -556,7 +750,7 @@ esp_err_t postGuideUpdate(httpd_req_t* req) { return requestDownload(req, downlo
 
 esp_err_t guideFail(httpd_req_t* req, const char* why) {
     httpd_resp_set_status(req, "400 Bad Request");
-    return httpd_resp_send(req, why, std::strlen(why));
+    return respond(req, why, std::strlen(why));
 }
 
 // The raw table, at most one slot, with an optional X-Guide-SHA256. It is written to the free slot and checked there;
@@ -612,13 +806,13 @@ esp_err_t getScreen(httpd_req_t* req) {
     uint8_t* frame = reinterpret_cast<uint8_t*>(s_json) + kHeadLen + gfx::kBytes;
     if (!s_json || !ssd1306::lastFrame(frame)) {
         httpd_resp_set_status(req, "503 Service Unavailable");
-        return httpd_resp_send(req, "busy", 4);
+        return respond(req, "busy", 4);
     }
     std::memcpy(s_json, kHead, kHeadLen);
     gfx::pbmRows(frame, reinterpret_cast<uint8_t*>(s_json) + kHeadLen);
     httpd_resp_set_type(req, "image/x-portable-bitmap");
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
-    return httpd_resp_send(req, s_json, kHeadLen + gfx::kBytes);
+    return respond(req, s_json, kHeadLen + gfx::kBytes);
 }
 
 // ---- firmware ----
@@ -635,7 +829,7 @@ esp_err_t getFirmware(httpd_req_t* req) {
     j.str(running ? running->label : "");
     j.raw("%s}", last);
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, j.c_str(), j.size());
+    return respond(req, j.c_str(), j.size());
 }
 
 // The same request as Update in Settings > Firmware, without the install prompt.
@@ -648,7 +842,7 @@ constexpr int kConfirmWaitMs = 31000;
 
 esp_err_t otaFail(httpd_req_t* req, const char* status, const char* msg) {
     httpd_resp_set_status(req, status);
-    return httpd_resp_send(req, msg, std::strlen(msg));
+    return respond(req, msg, std::strlen(msg));
 }
 
 esp_err_t postOta(httpd_req_t* req) {
@@ -682,7 +876,7 @@ esp_err_t postOta(httpd_req_t* req) {
     const bool answered = xSemaphoreTake(s_decided, pdMS_TO_TICKS(kConfirmWaitMs)) == pdTRUE;
     if (!answered || !s_install) return otaFail(req, "403 Forbidden", "not confirmed");
     if (esp_ota_set_boot_partition(part) != ESP_OK) return otaFail(req, "500 Internal Server Error", "boot switch failed");
-    httpd_resp_send(req, "installing", 10);
+    respond(req, "installing", 10);
     xTimerStart(xTimerCreate("reboot", pdMS_TO_TICKS(1000), pdFALSE, nullptr, [](TimerHandle_t) { esp_restart(); }), 0);
     return ESP_OK;
 }
@@ -720,7 +914,7 @@ void start(const char* version) {
     s_decided = xSemaphoreCreateBinary();
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 6144;
-    cfg.max_uri_handlers = 24;
+    cfg.max_uri_handlers = 26;
     cfg.lru_purge_enable = true;
     cfg.recv_wait_timeout = 10;
     cfg.close_fn = onClose;
@@ -746,6 +940,8 @@ void start(const char* version) {
     handle("/api/guide/update", HTTP_POST, postGuideUpdate);
     handle("/api/firmware", HTTP_GET, getFirmware);
     handle("/api/firmware/update", HTTP_POST, postFirmwareUpdate);
+    handle("/api/scan", HTTP_POST, postScan);
+    handle("/api/scan", HTTP_DELETE, delScan);
     handle("/api/screen", HTTP_GET, getScreen);
     xTaskCreate(sseTask, "sse", 2048, nullptr, 2, nullptr);
 }

@@ -1,0 +1,5 @@
+# The send buffer (radio/sdkconfig.defaults) is 1,460 B, under the 2,440 B the SDK's lwIP Kconfig allows. A
+# project Kconfig is read before the components' ones, so this range is the one that applies.
+config LWIP_TCP_SND_BUF_DEFAULT
+    int
+    range 1460 65535

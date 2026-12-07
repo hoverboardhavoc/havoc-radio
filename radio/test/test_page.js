@@ -3,7 +3,9 @@
 // fields decoded from the 99.5 MHz bench capture), the Radio, Settings and Screen views by the location hash, the
 // Screen view's PBM reader and drawing, the header clock, the Time card and its controls posting /api/time, and the
 // frequency guide: the Radio view's table, the Settings > Guide card's update against a fake manifest and table, and
-// From file; the event stream's reopening; the Firmware card's Check for update and its line from GET /api/firmware.
+// From file; GET /api/strings and /api/state tried again after a failure; the event stream's events and its reopening after an error answer or 5 s of silence; the Firmware card's Check for update and its line from GET /api/firmware;
+// the Scan card: starting and cancelling a scan, a refusal's reason, its buttons while one runs, the frequency display following it, the
+// progress line, the result table and a row press tuning, the last scan's rows dimmed until a new scan's first result.
 //
 //   node test_page.js ROOT
 "use strict";
@@ -20,7 +22,7 @@ assert(lib, 'no <script id="lib"> in the page');
 const ctx = vm.createContext({});
 vm.runInContext(lib[1] + "\n;Object.assign(globalThis, { rdsHtml, showView, clockHtml, timeHtml, ageText, bindTime, " +
   "daysText, guideRows, renderGuide, guideInfoText, sha256, updateGuide, sendGuide, GUIDE_BASE, openEvents, " +
-  "firmwareText, checkFirmware, pbm, drawScreen });", ctx);
+  "firmwareText, checkFirmware, getJson, scanText, scanRows, renderScan, showScan, freqShown, bindScan, pbm, drawScreen });", ctx);
 // The page's other script must at least compile.
 for (const m of page.matchAll(/<script>([\s\S]*?)<\/script>/g)) new vm.Script(m[1]);
 
@@ -176,37 +178,61 @@ for (const n of [55, 56, 63, 64, 65]) {
   eq(ctx.sha256(b), crypto.createHash("sha256").update(b).digest("hex"), `SHA-256 of ${n} bytes`);
 }
 
-// The event stream: a dropped connection the EventSource retries itself shows offline and opens nothing new; one it
-// closed for good (an error answer, such as 503 with every stream taken) is opened again 5 s later.
+// The event stream: the state, guide and scan events each rendered as part of a state; a dropped connection the
+// EventSource retries itself shows offline and opens nothing new; one it closed for good (an error answer, such as 503
+// with every stream taken) is opened again 5 s later; one with no event for 5 s is closed and a new one opened.
 {
-  const sources = [], timers = [], states = [];
-  let offline = 0;
+  const sources = [], states = [];
+  let timers = [], offline = 0, nextTimer = 1;
   class FakeEventSource {
-    constructor(url) { this.url = url; this.readyState = FakeEventSource.CONNECTING; this.on = {}; sources.push(this); }
+    constructor(url) {
+      this.url = url; this.readyState = FakeEventSource.CONNECTING; this.on = {}; this.closed = false; sources.push(this);
+    }
     addEventListener(type, fn) { this.on[type] = fn; }
+    close() { this.closed = true; this.readyState = FakeEventSource.CLOSED; }
   }
   Object.assign(FakeEventSource, { CONNECTING: 0, OPEN: 1, CLOSED: 2 });
   ctx.EventSource = FakeEventSource;
-  ctx.setTimeout = (fn, ms) => timers.push([fn, ms]);
-  ctx.openEvents(s => states.push(s.hz), () => offline++);
+  ctx.setTimeout = (fn, ms) => { const id = nextTimer++; timers.push({ id, fn, ms }); return id; };
+  ctx.clearTimeout = id => { timers = timers.filter(x => x.id !== id); };
+  const fire = ms => { const x = timers.find(x => x.ms === ms); timers = timers.filter(y => y !== x); x.fn(); };
+  const pending = () => timers.map(x => x.ms).join();
+  ctx.openEvents(s => states.push(JSON.stringify(s)), () => offline++);
   eq(sources.length + "|" + sources[0].url, "1|/api/events", "one stream opened");
+  eq(pending(), "5000", "the silence watch runs from the open");
   sources[0].on.state({ data: '{"hz":99500000}' });
-  eq(states.join(), "99500000", "a state event rendered");
+  sources[0].on.guide({ data: '{"guide":[{"name":"Channel 292"}]}' });
+  sources[0].on.scan({ data: '{"scope":"all","running":true,"done":3}' });
+  sources[0].on.guide({ data: '{"guide":null}' });
+  eq(states.join("|"), '{"hz":99500000}|{"guide":[{"name":"Channel 292"}]}|{"scan":{"scope":"all","running":true,"done":3}}' +
+    '|{"guide":null}', "the state, guide and scan events rendered as parts of a state");
+  eq(pending(), "5000", "each event restarts the one silence watch");
+  states.length = 0;
   sources[0].readyState = FakeEventSource.CONNECTING;
   sources[0].onerror();
-  eq(offline + "|" + timers.length + "|" + sources.length, "1|0|1", "a dropped connection: offline, the EventSource retries");
+  eq(offline + "|" + pending() + "|" + sources.length, "1|5000|1", "a dropped connection: offline, the EventSource retries");
   sources[0].readyState = FakeEventSource.CLOSED;
   sources[0].onerror();
-  eq(offline + "|" + timers.length + "|" + timers[0][1], "2|1|5000", "closed for good: offline, a new one in 5 s");
+  eq(offline + "|" + pending(), "2|5000", "closed for good: offline, a new one in 5 s and no silence watch");
   eq(sources.length, 1, "nothing opened before the 5 s");
-  timers.shift()[0]();
+  fire(5000);
   eq(sources.length + "|" + sources[1].url, "2|/api/events", "a new stream after 5 s");
   sources[1].on.state({ data: '{"hz":6070000}' });
-  eq(states.join(), "99500000,6070000", "the new stream's state rendered");
+  eq(states.join(), '{"hz":6070000}', "the new stream's state rendered");
   sources[1].readyState = FakeEventSource.CLOSED;
   sources[1].onerror();
-  timers.shift()[0]();
+  fire(5000);
   eq(sources.length, 3, "and again after the next refusal");
+  // An open stream that goes silent: closed and a new one opened at once, once.
+  sources[2].readyState = FakeEventSource.OPEN;
+  sources[2].on.state({ data: '{"hz":6070000}' });
+  eq(pending(), "5000", "one watch on the open stream");
+  fire(5000);
+  eq(sources[2].closed + "|" + offline + "|" + sources.length + "|" + sources[3].url, "true|4|4|/api/events",
+    "5 s without an event: closed, offline, a new stream");
+  eq(pending(), "5000", "the new stream's watch only");
+  sources[3].on.scan({ data: '{"running":false}' });
+  eq(pending(), "5000", "the new stream heard from");
 }
 
 // The update flow against a fake data repository and radio.
@@ -233,6 +259,42 @@ async function flow(radio, opts, postOk = true) {
   return { result, log, posts };
 }
 (async () => {
+  // GET /api/strings and /api/state: a failure (no answer, an error status, a body that is not JSON) tried again after
+  // 1 s, up to 10 times.
+  {
+    const saved = ctx.setTimeout;
+    const waits = [];
+    ctx.setTimeout = (fn, ms) => { waits.push(ms); fn(); };
+    const server = answers => {
+      const asked = [];
+      const get = async url => {
+        asked.push(url);
+        const a = answers.length ? answers.shift() : "fail";
+        if (a === "fail") throw new TypeError("Failed to fetch");
+        if (a === "503") return { ok: false, status: 503, json: async () => { throw new Error("busy"); } };
+        if (a === "bad") return { ok: true, status: 200, json: async () => JSON.parse("{\"he") };
+        return { ok: true, status: 200, json: async () => a };
+      };
+      return { get, asked };
+    };
+    let s = server([{ hello: "Hello" }]);
+    eq(JSON.stringify(await ctx.getJson(s.get, "/api/strings")) + "|" + s.asked.length + "|" + waits.length,
+      '{"hello":"Hello"}|1|0', "answered at once: no retry");
+    s = server(["fail", "503", "bad", { hz: 99500000 }]);
+    eq(JSON.stringify(await ctx.getJson(s.get, "/api/state")) + "|" + s.asked.join() + "|" + waits.join(),
+      '{"hz":99500000}|/api/state,/api/state,/api/state,/api/state|1000,1000,1000',
+      "no answer, 503 and a cut body each tried again after 1 s");
+    waits.length = 0;
+    s = server(Array(10).fill("fail").concat([{ ok: 1 }]));
+    eq(JSON.stringify(await ctx.getJson(s.get, "/api/strings")) + "|" + s.asked.length + "|" + waits.length,
+      '{"ok":1}|11|10', "the tenth retry answered");
+    waits.length = 0;
+    s = server(Array(20).fill("503"));
+    let err = null;
+    try { await ctx.getJson(s.get, "/api/strings"); } catch (e) { err = e.message; }
+    eq(err + "|" + s.asked.length + "|" + waits.length, "/api/strings: 503|11|10", "given up after 10 retries");
+    ctx.setTimeout = saved;
+  }
   let r = await flow({ entries: 8780, sha256: tableSha });
   eq(r.result + "|" + r.log.join("|") + "|" + r.posts.length, "uptodate|Up to date|0", "up to date: nothing fetched or posted");
   r = await flow({ entries: 0 });
@@ -277,5 +339,101 @@ async function flow(radio, opts, postOk = true) {
   eq(await ctx.checkFirmware(answer(409), t), "No network", "409: no network configured");
   eq(await ctx.checkFirmware(answer(500), t), "Failed", "another status");
   eq(await ctx.checkFirmware(async () => { throw new TypeError("Failed to fetch"); }, t), "No connection", "no connection");
+  // The Scan card: Scan band and Scan all post /api/scan; the button of the running scan deletes it. A refusal is
+  // shown, an accepted request clears it.
+  const sent = [], msgs = [];
+  let status = 200, current = null;
+  const buttons = { band: {}, all: {} };
+  let error;
+  ctx.bindScan(buttons, async (method, body) => { sent.push(method + " " + JSON.stringify(body)); return { status, error }; },
+    s => msgs.push(s), t, () => current);
+  await buttons.band.onclick();
+  await buttons.all.onclick();
+  current = { scope: "all", running: true };
+  await buttons.all.onclick();
+  current = { scope: "band", running: true };
+  await buttons.band.onclick();
+  current = { scope: "band", running: false };
+  await buttons.band.onclick();
+  eq(sent.join("|"), 'POST {"scope":"band"}|POST {"scope":"all"}|DELETE undefined|DELETE undefined|POST {"scope":"band"}',
+    "Scan band and Scan all start, the running scan's button cancels it, a stopped scan's starts again");
+  // A refusal shows the radio's reason: translated when the page has a string for it, else the radio's text.
+  msgs.length = 0;
+  for ([status, error] of [[409, "scan running"], [409, "raw mode"], [409, "not in AM, LSB or USB"], [409, "not in a band"],
+    [400, "no guide"], [409, "chip busy"], [500, undefined], [0, undefined], [200, undefined]])
+    await buttons.all.onclick();
+  eq(JSON.stringify(msgs), JSON.stringify(["A scan is running", "Raw mode is on", "Only in AM, LSB and USB",
+    "Not in a band", "No guide", "chip busy", "Failed", "Failed", ""]),
+    "each refusal's reason, the radio's text for another, Failed without one, cleared when accepted");
+  // The buttons: Cancel on the running scan's, the other disabled; both back once it stops, however it stopped.
+  const shown = b => `${b.textContent}${b.disabled ? " (disabled)" : ""}${b.hidden ? " (hidden)" : ""}`;
+  const show = (s, what, want) => {
+    const el = { band: {}, all: {} };
+    ctx.showScan(el, s, t);
+    eq(`${shown(el.band)}|${shown(el.all)}`, want, what);
+  };
+  const inBand = { bands: ["MW", "49m"], band: "49m" };
+  show({ ...inBand, scan: null }, "no scan since power-up", "Scan band|Scan all");
+  show({ ...inBand, scan: { scope: "band", running: true } }, "Scan band runs", "Cancel|Scan all (disabled)");
+  show({ ...inBand, scan: { scope: "all", running: true } }, "Scan all runs", "Scan band (disabled)|Cancel");
+  show({ ...inBand, scan: { scope: "all", running: false } }, "stopped", "Scan band|Scan all");
+  show({ bands: ["MW", "49m"], band: "", scan: { scope: "all", running: true } }, "Scan all runs outside a band",
+    "Scan band (disabled) (hidden)|Cancel");
+  // The frequency display: the frequency being measured while a scan runs, the tuned one before its first and after.
+  const tunedAt = { freq: "6000", unit: "kHz" };
+  eq(ctx.freqShown({ ...tunedAt, scan: null }).join(" "), "6000 kHz", "no scan");
+  eq(ctx.freqShown({ ...tunedAt, scan: { running: true, khz: null } }).join(" "), "6000 kHz", "before the first");
+  eq(ctx.freqShown({ ...tunedAt, scan: { running: true, khz: 5915 } }).join(" "), "5915 kHz", "measuring 5915 kHz");
+  eq(ctx.freqShown({ freq: "7100.0", unit: "kHz", scan: { running: true, khz: 7085 } }).join(" "), "7085 kHz",
+    "measuring in SSB");
+  eq(ctx.freqShown({ ...tunedAt, scan: { running: false, khz: null } }).join(" "), "6000 kHz", "stopped");
+  // The line: progress while a scan runs, the last scan after it, Nothing heard without results.
+  const results = [{ khz: 6070, rssi: 48, snr: 21, name: "Channel 292" },
+    { khz: 5895, rssi: 41, snr: 17, name: "<b>Radio</b> & Co" }];
+  eq(ctx.scanText(null, t), "", "no scan since power-up");
+  eq(ctx.scanText({ scope: "band", band: "49m", running: true, done: 23, total: 58, results }, t), "Scanning 49m 23/58",
+    "progress of Scan band");
+  eq(ctx.scanText({ scope: "all", band: null, running: true, done: 0, total: 0, results: [] }, t), "Scanning all 0/0",
+    "Scan all while it counts");
+  eq(ctx.scanText({ scope: "band", band: "49m", running: false, done: 58, total: 58, results }, t), "Last scan: 49m 58/58",
+    "the last scan");
+  eq(ctx.scanText({ scope: "all", band: null, running: false, done: 12, total: 990, results: [] }, t),
+    "Last scan: all 12/990 · Nothing heard", "stopped early with nothing heard");
+  // The table: frequency, name, RSSI, SNR as text; the tuned row marked; a press tunes to the row's frequency.
+  const rows = node("tbody");
+  rows.children.push("a stale row");
+  const tuned = [];
+  ctx.renderScan(rows, ctx.scanRows({ running: false, results }, null), 6070000, doc, hz => tuned.push(hz));
+  eq(rows.children.length, 2, "two result rows");
+  eq(rows.children.map(r => r.className).join("|"), "on|", "the tuned frequency's row marked");
+  eq(rows.children[1].children.map(c => c.textContent).join("|"), "5895|<b>Radio</b> & Co|41 dBµV|17 dB",
+    "cells as text, unescaped and not parsed");
+  rows.children[1].onclick();
+  eq(JSON.stringify(tuned), "[5895000]", "a row press tunes to its frequency");
+  eq(rows.className, "", "rows of the last scan not stale");
+  ctx.renderScan(rows, ctx.scanRows(null, null), 6070000, doc, () => {});
+  eq(rows.children.length, 0, "no rows without a scan");
+  // A new scan keeps the last scan's rows, dimmed and not selectable, until its first result.
+  const lastRows = ctx.scanRows({ running: false, results }, null);
+  const started = ctx.scanRows({ running: true, results: [] }, lastRows);
+  eq(started.stale, true, "a new scan without a result: the last rows stale");
+  eq(started.results, results, "the last scan's rows kept");
+  eq(ctx.scanRows({ running: true, results: [] }, started).results, results, "still kept on the next event");
+  tuned.length = 0;
+  ctx.renderScan(rows, started, 6070000, doc, hz => tuned.push(hz));
+  eq(rows.className, "stale", "the table dimmed");
+  eq(rows.children.map(r => r.className).join("|"), "|", "no row marked while stale");
+  eq(rows.children.every(r => !r.onclick), true, "stale rows not selectable");
+  const first = [{ khz: 9420, rssi: 30, snr: 9, name: "First" }];
+  const fresh = ctx.scanRows({ running: true, results: first }, started);
+  eq(fresh.stale, false, "the new scan's first result replaces them");
+  eq(fresh.results, first, "only the new results");
+  ctx.renderScan(rows, fresh, 6070000, doc, hz => tuned.push(hz));
+  eq(rows.className, "", "no longer dimmed");
+  rows.children[0].onclick();
+  eq(JSON.stringify(tuned), "[9420000]", "a new row tunes");
+  eq(ctx.scanRows({ running: false, results: [] }, started).results.length, 0,
+    "a new scan that ends with nothing heard empties the table");
+  eq(ctx.scanRows({ running: true, results: [] }, null).results.length, 0, "a scan running at the page's load: no rows");
   console.log(`page: ${checks} checks, 0 failures`);
 })().catch(e => { console.error(e); process.exit(1); });

@@ -44,6 +44,7 @@ struct Key {
     uint32_t generation;
     bool am;
 } s_key{0, -2, 0, false};
+volatile uint32_t s_hitsVersion = 0;  // changes with every lookup
 
 class Lock {
 public:
@@ -85,6 +86,7 @@ const Hits& refresh(int32_t hz, bool am, int64_t utcMs) {
     Lock lock;
     s_key = k;
     s_am = am;
+    s_hitsVersion = s_hitsVersion + 1;
     if (am && s_slots.active() >= 0)
         lookup(s_slots.source(), s_slots.info(), hz, utcMs, *s_hits);
     else
@@ -96,6 +98,29 @@ void withHits(void (*fn)(const Hits&, bool, void*), void* arg) {
     Lock lock;
     if (!s_hits) s_hits = new Hits();
     fn(*s_hits, s_am, arg);
+}
+
+uint32_t hitsVersion() { return s_hitsVersion; }
+
+bool scanFirst(scan::Cursor& c, int32_t loKhz, int32_t hiKhz, int64_t utcMs, uint32_t& generation) {
+    Lock lock;
+    if (s_slots.active() < 0) return false;
+    generation = s_generation;
+    scan::first(s_slots.source(), s_slots.info(), c, loKhz, hiKhz, utcMs);
+    return true;
+}
+
+bool scanNext(scan::Cursor& c, uint32_t generation, uint16_t& khz, uint16_t& name) {
+    Lock lock;
+    if (generation != s_generation || s_slots.active() < 0) return false;
+    return scan::next(s_slots.source(), s_slots.info(), c, khz, name);
+}
+
+bool stringOf(uint32_t generation, uint16_t idx, char* out) {
+    out[0] = 0;
+    Lock lock;
+    if (generation != s_generation || s_slots.active() < 0) return false;
+    return readString(s_slots.source(), s_slots.info(), idx, out);
 }
 
 Update::Update() : sector_(nullptr), writer_(nullptr) {}

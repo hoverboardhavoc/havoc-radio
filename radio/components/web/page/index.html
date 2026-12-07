@@ -34,6 +34,7 @@ section { background: var(--card); border: 1px solid var(--line); border-radius:
 label { display: grid; gap: 4px; color: var(--muted); font-size: 0.85rem; }
 input, select, button { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
 button { cursor: pointer; }
+button:disabled { cursor: default; opacity: .5; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 input[type=range] { width: 100%; padding: 0; }
 table { width: 100%; border-collapse: collapse; }
@@ -62,6 +63,12 @@ td.a button { padding: 2px 7px; }
 .guide tr.on td { color: var(--accent); font-weight: 600; }
 #guideMsg { color: var(--muted); margin: 6px 0 0; }
 #guideMsg:empty { display: none; }
+#scanMsg { color: var(--muted); margin: 8px 0 0; }
+#scanMsg:empty { display: none; }
+.scan td:nth-child(2) { font-family: inherit; white-space: normal; }
+.scan td:nth-child(n+3) { white-space: nowrap; }
+.scan tbody tr { cursor: pointer; }
+.scan tbody.stale tr { cursor: default; opacity: 0.45; }
 #screen { display: block; width: 100%; image-rendering: pixelated; border-radius: 6px; }
 </style>
 </head>
@@ -89,6 +96,19 @@ td.a button { padding: 2px 7px; }
       <input id="tuneIn" inputmode="decimal" size="10">
       <button id="tune" type="button" class="primary" data-t="web_tune"></button>
       <button id="up" type="button">+</button>
+    </div>
+  </section>
+
+  <section id="scanCard" hidden>
+    <h2 data-t="web_scan"></h2>
+    <div class="row" style="margin-top:0">
+      <button id="scanBand" type="button" class="primary" data-t="scan_band"></button>
+      <button id="scanAll" type="button" data-t="scan_all"></button>
+    </div>
+    <p id="scanMsg"></p>
+    <div class="guide scan" id="scanTable" hidden>
+      <table><thead><tr><th>kHz</th><th data-t="web_name"></th><th>RSSI</th><th>SNR</th></tr></thead>
+        <tbody id="scanRows"></tbody></table>
     </div>
   </section>
 
@@ -383,6 +403,75 @@ async function checkFirmware(post, t) {
   try { r = await post(); } catch (e) { return t('web_offline'); }
   return r.status === 202 ? t('web_checking') : r.status === 409 ? t('no_network') : t('web_failed');
 }
+// ---- the guide scan ----
+// The Scan card's line for the state's `scan` (null before the first since the radio's power-up): the progress while
+// one runs, else the last scan with its count, and Nothing heard when it kept no result.
+function scanText(sc, t) {
+  if (!sc) return '';
+  const scope = sc.band || t('all');
+  if (sc.running) return `${fmt(t('scanning_s'), scope)} ${sc.done}/${sc.total}`;
+  return `${t('last_scan')}: ${scope} ${sc.done}/${sc.total}` + (sc.results.length ? '' : ` · ${t('nothing_heard')}`);
+}
+// The rows the Scan card shows for the scan `sc`, given the rows it showed before (`shown`): a new scan without a result
+// yet keeps the last scan's rows, stale (dimmed and not selectable), until its first result; else the scan's own rows.
+function scanRows(sc, shown) {
+  const results = (sc && sc.results) || [];
+  if (sc && sc.running && !results.length && shown && shown.results.length) return { results: shown.results, stale: true };
+  return { results, stale: false };
+}
+// Fills the Scan card's table with `rows` (from scanRows): frequency, name, RSSI and SNR, strongest first, the names set
+// with textContent only. The row of the tuned frequency `hz` is marked; a press on a row calls tune(hz) with its
+// frequency. Stale rows are dimmed, unmarked and do nothing when pressed.
+function renderScan(tbody, rows, hz, doc, tune) {
+  tbody.textContent = '';
+  tbody.className = rows.stale ? 'stale' : '';
+  for (const r of rows.results) {
+    const tr = doc.createElement('tr');
+    if (!rows.stale && Math.round(hz / 1000) === r.khz) tr.className = 'on';
+    for (const c of [String(r.khz), r.name, `${r.rssi} dBµV`, `${r.snr} dB`]) {
+      const td = doc.createElement('td'); td.textContent = c; tr.appendChild(td);
+    }
+    if (!rows.stale) tr.onclick = () => tune(r.khz * 1000);
+    tbody.appendChild(tr);
+  }
+}
+// The Scan card's buttons for the state `s`: Scan band inside a band, Scan all; while a scan runs, the button that
+// started it reads Cancel and the other is disabled. Both return when it stops, however it stopped.
+function showScan(el, s, t) {
+  const sc = s.scan && s.scan.running ? s.scan : null;
+  for (const [scope, b, key] of [['band', el.band, 'scan_band'], ['all', el.all, 'scan_all']]) {
+    b.textContent = t(sc && sc.scope === scope ? 'web_cancel' : key);
+    b.disabled = !!sc && sc.scope !== scope;
+  }
+  el.band.hidden = !(s.bands && s.bands.includes(s.band));
+}
+// The frequency display and its unit: while a scan runs, the frequency being measured, as the radio's scanning screen
+// shows it; else the tuned frequency.
+function freqShown(s) {
+  return s.scan && s.scan.running && s.scan.khz != null ? [String(s.scan.khz), 'kHz'] : [s.freq, s.unit];
+}
+// The radio's reasons for refusing a scan (the answer's `error`) and their strings.
+const SCAN_REFUSALS = { 'no guide': 'no_guide', 'scan running': 'web_scan_running', 'raw mode': 'web_raw_mode',
+  'not in AM, LSB or USB': 'web_not_am', 'not in a band': 'web_not_in_band' };
+// The Scan card's line for an answer to POST or DELETE /api/scan: nothing when accepted, else the refusal's reason,
+// the radio's own text for a reason without a string, or Failed.
+function scanAnswer(r, t) {
+  if (r.status === 200) return '';
+  if (r.error && SCAN_REFUSALS[r.error]) return t(SCAN_REFUSALS[r.error]);
+  return r.error || t('web_failed');
+}
+// The Scan card's buttons: Scan band and Scan all post /api/scan with the scope; the one that started the running scan
+// (`scan()`, the state's) deletes it instead. `send(method, body)` sends the request and resolves to {status, error};
+// `msg(text)` shows the answer by scanAnswer, cleared ('') when the radio accepts.
+function bindScan(el, send, msg, t, scan) {
+  const answer = r => msg(scanAnswer(r, t));
+  for (const [scope, b] of [['band', el.band], ['all', el.all]]) {
+    b.onclick = async () => {
+      const sc = scan();
+      answer(await (sc && sc.running && sc.scope === scope ? send('DELETE') : send('POST', { scope })));
+    };
+  }
+}
 // The Time card's controls: the switch posts {sync}, Save posts the server typed, Default an empty server (the
 // radio's default). `post(url, body)` sends it.
 function bindTime(el, post) {
@@ -391,16 +480,48 @@ function bindTime(el, post) {
   el.def.onclick = () => post('/api/time', { server: '' });
   el.server.onkeydown = e => { if (e.key === 'Enter') el.save.onclick(); };
 }
-// The live state from /api/events. An EventSource reconnects by itself after a dropped connection but closes for
-// good on an error answer, such as 503 when the radio's streams are all taken; a new one then opens 5 s later.
+// GET url as JSON through `get` (fetch), again 1 s after it fails (no answer, an error status or a body that is not
+// JSON), up to 10 times; rejects with the last failure. A radio short of memory resets connections it cannot answer.
+const GET_RETRIES = 10;
+const GET_RETRY_MS = 1000;
+async function getJson(get, url) {
+  for (let n = 0; ; n++) {
+    try {
+      const r = await get(url);
+      if (!r.ok) throw new Error(`${url}: ${r.status}`);
+      return await r.json();
+    } catch (e) {
+      if (n === GET_RETRIES) throw e;
+    }
+    await new Promise(done => setTimeout(done, GET_RETRY_MS));
+  }
+}
+// The live state from /api/events: the state every 500 ms, the guide ({guide}) and the scan (the scan object) when
+// they change, each given to onState as part of a state. An EventSource reconnects by itself after a dropped
+// connection but closes for good on an error answer, such as 503 when the radio's streams are all taken; a new one
+// then opens 5 s later. A stream with no event for 5 s (its reset lost while the radio was out of memory) is closed
+// and a new one opened.
 const EVENTS_RETRY_MS = 5000;
+const EVENTS_SILENT_MS = 5000;
 function openEvents(onState, onOffline, onOpen) {
   const es = new EventSource('/api/events');
+  const again = () => openEvents(onState, onOffline, onOpen);
+  let silent = null;
+  const heard = () => {
+    clearTimeout(silent);
+    silent = setTimeout(() => { es.close(); onOffline(); again(); }, EVENTS_SILENT_MS);
+  };
+  heard();
   if (onOpen) es.onopen = onOpen;
-  es.addEventListener('state', e => onState(JSON.parse(e.data)));
+  const on = (type, toState) => es.addEventListener(type, e => { heard(); onState(toState(JSON.parse(e.data))); });
+  on('state', d => d);
+  on('guide', d => d);
+  on('scan', d => ({ scan: d }));
   es.onerror = () => {
     onOffline();
-    if (es.readyState === EventSource.CLOSED) setTimeout(() => openEvents(onState, onOffline, onOpen), EVENTS_RETRY_MS);
+    if (es.readyState !== EventSource.CLOSED) return;
+    clearTimeout(silent);
+    setTimeout(again, EVENTS_RETRY_MS);
   };
   return es;
 }
@@ -408,13 +529,15 @@ function openEvents(onState, onOffline, onOpen) {
 <script>
 const $ = id => document.getElementById(id);
 let T = {}, lang = '', st = null;
+let scanNote = '';  // the Scan card's refusal, shown in place of its line until the radio accepts a request
+let scanShown = null;  // the Scan card's rows (scanRows): the last scan's, kept stale until a new scan's first result
 // The radio's UTC when the last state came, and the browser's clock then: the clock runs on between states.
 let clockBase = { utc: null, at: 0 };
 const radioUtc = () => clockBase.utc == null ? null : clockBase.utc + (Date.now() - clockBase.at);
 
 const t = k => T[k] || k;
 async function loadStrings() {
-  T = await (await fetch('/api/strings')).json();
+  T = await getJson(fetch, '/api/strings');
   document.querySelectorAll('[data-t]').forEach(e => { e.textContent = t(e.dataset.t); });
   document.querySelectorAll('[data-ph]').forEach(e => { e.placeholder = t(e.dataset.ph); });
   document.documentElement.lang = lang || 'en';
@@ -454,8 +577,7 @@ function render(s) {
     if (document.activeElement !== $('server')) $('server').value = s.time.server;
   }
   showClock();
-  $('freq').textContent = s.freq;
-  $('unit').textContent = s.unit;
+  [$('freq').textContent, $('unit').textContent] = freqShown(s);
   $('band').textContent = s.band;
   $('mode').textContent = s.mode;
   $('bars').textContent = '▂▃▅▆█'.slice(0, s.bars).padEnd(5, '·');
@@ -464,6 +586,13 @@ function render(s) {
   $('rds').innerHTML = rdsHtml(s.rds, s.hz, t);
   $('guide').hidden = !(s.guide && s.guide.length);
   renderGuide($('guideRows'), s.guide, t, document);
+  // The Scan card in AM, LSB and USB.
+  $('scanCard').hidden = s.mode === 'FM';
+  showScan({ band: $('scanBand'), all: $('scanAll') }, s, t);
+  $('scanMsg').textContent = scanNote || scanText(s.scan, t);
+  scanShown = scanRows(s.scan, scanShown);
+  $('scanTable').hidden = !scanShown.results.length;
+  renderScan($('scanRows'), scanShown, s.hz, document, tuneTo);
   if (document.activeElement !== $('tuneIn')) $('tuneIn').value = s.mode === 'FM' ? (s.hz / 1e6).toFixed(2) : (s.hz / 1e3).toString();
   if (s.bands) fill($('bandSel'), s.bands, Math.max(0, s.bands.indexOf(s.band)));
   const modes = s.mode === 'FM' ? ['FM'] : s.ssb ? ['AM', 'LSB', 'USB'] : ['AM'];
@@ -517,6 +646,14 @@ $('vol').onchange = e => post('/api/volume', { volume: +e.target.value });
 $('mute').onchange = e => post('/api/volume', { mute: e.target.checked });
 $('presetAdd').onclick = () => { post('/api/presets', { action: 'add', name: $('presetName').value }); $('presetName').value = ''; };
 $('join').onclick = () => post('/api/wifi', { ssid: $('ssid').value, password: $('pass').value });
+bindScan({ band: $('scanBand'), all: $('scanAll') }, async (method, body) => {
+  try {
+    const r = await fetch('/api/scan', { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
+    const answer = await r.json().catch(() => null);
+    if (r.ok) render({ scan: answer });
+    return { status: r.status, error: answer && answer.error };
+  } catch (e) { return { status: 0 }; }
+}, s => { scanNote = s; $('scanMsg').textContent = s || scanText(st.scan, t); }, t, () => st && st.scan);
 bindTime({ sync: $('timeSync'), server: $('server'), save: $('serverSave'), def: $('serverDefault') }, async (url, body) => {
   $('timeMsg').textContent = '';
   if (!(await post(url, body))) $('timeMsg').textContent = t('web_failed');
@@ -594,7 +731,7 @@ $('guideFile').onchange = async () => {
 };
 
 async function start() {
-  render(await (await fetch('/api/state')).json());
+  render(await getJson(fetch, '/api/state'));
   loadGuide();
   openEvents(s => { render(s); $('status').textContent = ''; }, () => { $('status').textContent = t('web_offline'); },
     loadFirmware);
