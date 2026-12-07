@@ -16,6 +16,9 @@ CONFIG_MBEDTLS_DYNAMIC_FREE_PEER_CERT=y
 CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y
 # A dropped event stream is closed with a reset, which frees its unsent data at once.
 CONFIG_LWIP_SO_LINGER=y
-# One segment of send buffer per connection, the data it holds until the client acknowledges it; under the SDK's
-# minimum, which components/web/Kconfig.projbuild lowers.
+# The send buffer per connection, the data it holds until the client acknowledges it; under the SDK's minimum, which
+# components/web/Kconfig.projbuild lowers.
 CONFIG_LWIP_TCP_SND_BUF_DEFAULT=1460
+# Every TCP segment takes a whole-MSS buffer however little it carries (the SDK's lwIP sends single pbufs), so a
+# small MSS keeps what each open connection holds small: 688 B a segment instead of 1,592 B at 1,440.
+CONFIG_LWIP_TCP_MSS=536

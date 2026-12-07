@@ -601,12 +601,6 @@ esp_err_t getEvents(httpd_req_t* req) {
     return ESP_OK;
 }
 
-// The send buffer is one segment (radio/sdkconfig.defaults), under the two lwIP's sanity checks ask for, so radio/
-// CMakeLists.txt turns those checks off; these are the ones that still apply.
-static_assert(TCP_SNDLOWAT < TCP_SND_BUF, "lwIP: TCP_SNDLOWAT under TCP_SND_BUF");
-static_assert(TCP_SNDQUEUELOWAT < TCP_SND_QUEUELEN, "lwIP: TCP_SNDQUEUELOWAT under TCP_SND_QUEUELEN");
-static_assert(TCP_SND_QUEUELEN >= 2 * (TCP_SND_BUF / TCP_MSS), "lwIP: TCP_SND_QUEUELEN at least 2 * TCP_SND_BUF / TCP_MSS");
-
 // The chunk around an event: its length in hex (3 digits under 4 KB) with CRLF, and the CRLF after it.
 constexpr size_t kChunkFraming = 7;
 // An event's text at most, so that with its chunk framing it stays under TCP_SND_BUF.

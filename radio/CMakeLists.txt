@@ -8,13 +8,6 @@ set(EXCLUDE_COMPONENTS coap mqtt esp-wolfssl freemodbus libsodium protobuf-c pro
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(havoc-radio)
 
-# The one-segment send buffer (sdkconfig.defaults) is under the two segments lwIP's sanity checks ask for, so they are
-# off for lwIP; web.cpp checks the ones that still apply. With one segment TCP_SND_QUEUELEN is 5, and lwIP's
-# TCP_SNDQUEUELOWAT (at least 5) must stay under it: half the queue, as lwIP takes for larger ones.
-idf_component_get_property(lwip_lib lwip COMPONENT_LIB)
-target_compile_definitions(${lwip_lib} PRIVATE LWIP_DISABLE_TCP_SANITY_CHECKS=1
-    PUBLIC "TCP_SNDQUEUELOWAT=((TCP_SND_QUEUELEN) / 2)")
-
 # The app image must fit both app slots of partitions.csv.
 partition_table_get_partition_info(ota_0_size "--partition-name ota_0" "size")
 partition_table_get_partition_info(ota_1_size "--partition-name ota_1" "size")
