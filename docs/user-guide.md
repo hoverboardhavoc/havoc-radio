@@ -747,7 +747,8 @@ The Radio view:
   While it runs, the section shows its progress, for example `Scanning 49m 23/58`, the frequency section shows the
   frequency being measured, and the button that started it reads `Cancel` and ends it with the results so far; the
   other button is disabled. Afterwards it shows the last scan with its count. The results are listed strongest first with
-  their frequency, name, RSSI and signal-to-noise ratio; a press on a row tunes the K-Radio to it. A refused scan shows
+  their frequency, name, RSSI and signal-to-noise ratio; a press on a row tunes the K-Radio to it. When a new scan
+  starts, the last scan's rows stay, dimmed and not selectable, until the new scan has its first result. A refused scan shows
   the reason, such as `A scan is running` or `Not in a band`. A scan started from the page runs the same way as one
   started on the K-Radio, which shows nothing new on its screen; the wheel does not tune while it runs.
   `POST http://radio.local/api/scan` with `{"scope": "band"}` or `{"scope": "all"}` starts one and answers with the

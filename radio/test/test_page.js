@@ -5,7 +5,7 @@
 // frequency guide: the Radio view's table, the Settings > Guide card's update against a fake manifest and table, and
 // From file; GET /api/strings and /api/state tried again after a failure; the event stream's events and its reopening after an error answer or 5 s of silence; the Firmware card's Check for update and its line from GET /api/firmware;
 // the Scan card: starting and cancelling a scan, a refusal's reason, its buttons while one runs, the frequency display following it, the
-// progress line, the result table and a row press tuning.
+// progress line, the result table and a row press tuning, the last scan's rows dimmed until a new scan's first result.
 //
 //   node test_page.js ROOT
 "use strict";
@@ -22,7 +22,7 @@ assert(lib, 'no <script id="lib"> in the page');
 const ctx = vm.createContext({});
 vm.runInContext(lib[1] + "\n;Object.assign(globalThis, { rdsHtml, showView, clockHtml, timeHtml, ageText, bindTime, " +
   "daysText, guideRows, renderGuide, guideInfoText, sha256, updateGuide, sendGuide, GUIDE_BASE, openEvents, " +
-  "firmwareText, checkFirmware, getJson, scanText, renderScan, showScan, freqShown, bindScan, pbm, drawScreen });", ctx);
+  "firmwareText, checkFirmware, getJson, scanText, scanRows, renderScan, showScan, freqShown, bindScan, pbm, drawScreen });", ctx);
 // The page's other script must at least compile.
 for (const m of page.matchAll(/<script>([\s\S]*?)<\/script>/g)) new vm.Script(m[1]);
 
@@ -403,14 +403,37 @@ async function flow(radio, opts, postOk = true) {
   const rows = node("tbody");
   rows.children.push("a stale row");
   const tuned = [];
-  ctx.renderScan(rows, { results }, 6070000, doc, hz => tuned.push(hz));
+  ctx.renderScan(rows, ctx.scanRows({ running: false, results }, null), 6070000, doc, hz => tuned.push(hz));
   eq(rows.children.length, 2, "two result rows");
   eq(rows.children.map(r => r.className).join("|"), "on|", "the tuned frequency's row marked");
   eq(rows.children[1].children.map(c => c.textContent).join("|"), "5895|<b>Radio</b> & Co|41 dBµV|17 dB",
     "cells as text, unescaped and not parsed");
   rows.children[1].onclick();
   eq(JSON.stringify(tuned), "[5895000]", "a row press tunes to its frequency");
-  ctx.renderScan(rows, null, 6070000, doc, () => {});
+  eq(rows.className, "", "rows of the last scan not stale");
+  ctx.renderScan(rows, ctx.scanRows(null, null), 6070000, doc, () => {});
   eq(rows.children.length, 0, "no rows without a scan");
+  // A new scan keeps the last scan's rows, dimmed and not selectable, until its first result.
+  const lastRows = ctx.scanRows({ running: false, results }, null);
+  const started = ctx.scanRows({ running: true, results: [] }, lastRows);
+  eq(started.stale, true, "a new scan without a result: the last rows stale");
+  eq(started.results, results, "the last scan's rows kept");
+  eq(ctx.scanRows({ running: true, results: [] }, started).results, results, "still kept on the next event");
+  tuned.length = 0;
+  ctx.renderScan(rows, started, 6070000, doc, hz => tuned.push(hz));
+  eq(rows.className, "stale", "the table dimmed");
+  eq(rows.children.map(r => r.className).join("|"), "|", "no row marked while stale");
+  eq(rows.children.every(r => !r.onclick), true, "stale rows not selectable");
+  const first = [{ khz: 9420, rssi: 30, snr: 9, name: "First" }];
+  const fresh = ctx.scanRows({ running: true, results: first }, started);
+  eq(fresh.stale, false, "the new scan's first result replaces them");
+  eq(fresh.results, first, "only the new results");
+  ctx.renderScan(rows, fresh, 6070000, doc, hz => tuned.push(hz));
+  eq(rows.className, "", "no longer dimmed");
+  rows.children[0].onclick();
+  eq(JSON.stringify(tuned), "[9420000]", "a new row tunes");
+  eq(ctx.scanRows({ running: false, results: [] }, started).results.length, 0,
+    "a new scan that ends with nothing heard empties the table");
+  eq(ctx.scanRows({ running: true, results: [] }, null).results.length, 0, "a scan running at the page's load: no rows");
   console.log(`page: ${checks} checks, 0 failures`);
 })().catch(e => { console.error(e); process.exit(1); });

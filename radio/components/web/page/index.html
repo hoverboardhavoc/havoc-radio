@@ -68,6 +68,7 @@ td.a button { padding: 2px 7px; }
 .scan td:nth-child(2) { font-family: inherit; white-space: normal; }
 .scan td:nth-child(n+3) { white-space: nowrap; }
 .scan tbody tr { cursor: pointer; }
+.scan tbody.stale tr { cursor: default; opacity: 0.45; }
 #screen { display: block; width: 100%; image-rendering: pixelated; border-radius: 6px; }
 </style>
 </head>
@@ -411,17 +412,26 @@ function scanText(sc, t) {
   if (sc.running) return `${fmt(t('scanning_s'), scope)} ${sc.done}/${sc.total}`;
   return `${t('last_scan')}: ${scope} ${sc.done}/${sc.total}` + (sc.results.length ? '' : ` · ${t('nothing_heard')}`);
 }
-// Fills the Scan card's table: frequency, name, RSSI and SNR, strongest first, the names set with textContent only. The
-// row of the tuned frequency `hz` is marked; a press on a row calls tune(hz) with its frequency.
-function renderScan(tbody, sc, hz, doc, tune) {
+// The rows the Scan card shows for the scan `sc`, given the rows it showed before (`shown`): a new scan without a result
+// yet keeps the last scan's rows, stale (dimmed and not selectable), until its first result; else the scan's own rows.
+function scanRows(sc, shown) {
+  const results = (sc && sc.results) || [];
+  if (sc && sc.running && !results.length && shown && shown.results.length) return { results: shown.results, stale: true };
+  return { results, stale: false };
+}
+// Fills the Scan card's table with `rows` (from scanRows): frequency, name, RSSI and SNR, strongest first, the names set
+// with textContent only. The row of the tuned frequency `hz` is marked; a press on a row calls tune(hz) with its
+// frequency. Stale rows are dimmed, unmarked and do nothing when pressed.
+function renderScan(tbody, rows, hz, doc, tune) {
   tbody.textContent = '';
-  for (const r of (sc && sc.results) || []) {
+  tbody.className = rows.stale ? 'stale' : '';
+  for (const r of rows.results) {
     const tr = doc.createElement('tr');
-    if (Math.round(hz / 1000) === r.khz) tr.className = 'on';
+    if (!rows.stale && Math.round(hz / 1000) === r.khz) tr.className = 'on';
     for (const c of [String(r.khz), r.name, `${r.rssi} dBµV`, `${r.snr} dB`]) {
       const td = doc.createElement('td'); td.textContent = c; tr.appendChild(td);
     }
-    tr.onclick = () => tune(r.khz * 1000);
+    if (!rows.stale) tr.onclick = () => tune(r.khz * 1000);
     tbody.appendChild(tr);
   }
 }
@@ -520,6 +530,7 @@ function openEvents(onState, onOffline, onOpen) {
 const $ = id => document.getElementById(id);
 let T = {}, lang = '', st = null;
 let scanNote = '';  // the Scan card's refusal, shown in place of its line until the radio accepts a request
+let scanShown = null;  // the Scan card's rows (scanRows): the last scan's, kept stale until a new scan's first result
 // The radio's UTC when the last state came, and the browser's clock then: the clock runs on between states.
 let clockBase = { utc: null, at: 0 };
 const radioUtc = () => clockBase.utc == null ? null : clockBase.utc + (Date.now() - clockBase.at);
@@ -579,8 +590,9 @@ function render(s) {
   $('scanCard').hidden = s.mode === 'FM';
   showScan({ band: $('scanBand'), all: $('scanAll') }, s, t);
   $('scanMsg').textContent = scanNote || scanText(s.scan, t);
-  $('scanTable').hidden = !(s.scan && s.scan.results.length);
-  renderScan($('scanRows'), s.scan, s.hz, document, tuneTo);
+  scanShown = scanRows(s.scan, scanShown);
+  $('scanTable').hidden = !scanShown.results.length;
+  renderScan($('scanRows'), scanShown, s.hz, document, tuneTo);
   if (document.activeElement !== $('tuneIn')) $('tuneIn').value = s.mode === 'FM' ? (s.hz / 1e6).toFixed(2) : (s.hz / 1e3).toString();
   if (s.bands) fill($('bandSel'), s.bands, Math.max(0, s.bands.indexOf(s.band)));
   const modes = s.mode === 'FM' ? ['FM'] : s.ssb ? ['AM', 'LSB', 'USB'] : ['AM'];
