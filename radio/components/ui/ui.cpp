@@ -666,6 +666,7 @@ void Ui::activate(const State& s, const Status& st, Output& out, uint32_t now) {
             return;
         case Act::Scan:
             scanFrom_ = st.scan ? st.scan->id : -1;
+            scanResults_ = true;
             out.push(Cmd::GuideScan, arg);
             view_ = View::Scanning;
             depth_ = 0;
@@ -763,7 +764,9 @@ void Ui::event(const Event& e, uint32_t now, const State& s, const Status& st, O
                     out.push(Cmd::Install);
                     return message(i18n::tr(s.lang, Str::installing));
                 // Scanning: a press stops the scan; its results follow.
-                case View::Scanning: return out.push(Cmd::GuideScanStop);
+                case View::Scanning:
+                    scanResults_ = true;
+                    return out.push(Cmd::GuideScanStop);
                 case View::Entry: {
                     char buf[2];
                     const char* k = ringKey(entryIdx_, buf);
@@ -849,7 +852,10 @@ void Ui::event(const Event& e, uint32_t now, const State& s, const Status& st, O
                 toast(i18n::tr(s.lang, Str::toast_cancelled), now);
                 return goHome();
             }
-            if (view_ == View::Scanning) return out.push(Cmd::GuideScanStop);
+            if (view_ == View::Scanning) {
+                scanResults_ = true;
+                return out.push(Cmd::GuideScanStop);
+            }
             scanBack(st, out);
             if (view_ == View::List || view_ == View::Info || view_ == View::Entry || view_ == View::Station ||
                 view_ == View::Lamp)
@@ -876,13 +882,28 @@ void Ui::tick(uint32_t now, const State& s, const Status& st, Output& out) {
         toast(i18n::tr(s.lang, Str::toast_cancelled), now);
         goHome();
     }
-    // The scan ended, ran to its end or stopped: its results. Cancelled, or not started: home.
+    // A scan started elsewhere (the web page or the API): the scanning screen, from any screen but the splash, the
+    // confirm screen and a message (a running install).
+    if (const scan::State* sc = st.scan) {
+        if (sc->phase == scan::Phase::Running && sc->id != seenScan_ && view_ != View::Scanning &&
+            view_ != View::Splash && view_ != View::Confirm && view_ != View::Message) {
+            scanFrom_ = -1;
+            scanResults_ = false;
+            view_ = View::Scanning;
+            depth_ = 0;
+        }
+        seenScan_ = sc->id;
+    }
+    // The scan ended, ran to its end or stopped: its results if it was started or stopped on the radio, else home.
+    // Cancelled, or not started: home.
     if (view_ == View::Scanning) {
         const scan::State* sc = st.scan;
         if (!sc || sc->id == scanFrom_ || sc->phase == scan::Phase::None)
             goHome();
-        else if (sc->phase == scan::Phase::Done)
+        else if (sc->phase == scan::Phase::Done && scanResults_)
             openScan(false, now, s, st, out);
+        else if (sc->phase == scan::Phase::Done)
+            goHome();
     }
 }
 

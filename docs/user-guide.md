@@ -750,7 +750,10 @@ The Radio view:
   their frequency, name, RSSI and signal-to-noise ratio; a press on a row tunes the K-Radio to it. When a new scan
   starts, the last scan's rows stay, dimmed and not selectable, until the new scan has its first result. A refused scan shows
   the reason, such as `A scan is running` or `Not in a band`. A scan started from the page runs the same way as one
-  started on the K-Radio, which shows nothing new on its screen; the wheel does not tune while it runs.
+  started on the K-Radio, which shows its scanning screen while it runs (except on the firmware confirm screen and
+  during an install); a press, the side button and a long press work there as for a scan started on the K-Radio. When
+  it ends by itself or from the page, the K-Radio returns to the home screen; the results are on the page and under
+  `Last scan`.
   `POST http://radio.local/api/scan` with `{"scope": "band"}` or `{"scope": "all"}` starts one and answers with the
   `scan` object (409 while one runs, in FM or outside a band; 400 without a guide; the reason in `error`),
   `DELETE /api/scan` stops it, and `GET /api/state` includes it as `scan`, with the frequency being measured as `khz`

@@ -1,6 +1,7 @@
 // The guide scan's core on the test tables scan.bin and b26.bin (radio/test/guide/): the frequency set (on air,
 // without the clock, the scope's limits, duplicates and 0.1 kHz entries rounded), the 40 strongest with ties, stop
-// and cancel, the frequency the scan started on; and in the UI, the commands for each way out of a scan.
+// and cancel, the frequency the scan started on; and in the UI, the commands for each way out of a scan and a scan
+// started elsewhere.
 #include <string>
 
 #include "guide_core.h"
@@ -217,11 +218,86 @@ TEST(scan_ui_frequencies) {
     m.tick(t += ui::kMenuTimeoutMs + 1);
     CHECK(m.ui.view() == View::Home);
     CHECK_EQ(m.s.hz, 5900000);
-    // A scan started elsewhere (the web page): the knob does not tune on home until it ends.
+    // A scan started elsewhere (the web page): the scanning screen, where the knob does not tune, until it ends.
     m.startScan(scan::Scope::All);
     m.ev(t += 100, EventType::Turn, 1);
+    CHECK(m.ui.view() == View::Scanning);
     CHECK_EQ(m.s.hz, 5900000);
     m.scanStep(10);
     m.ev(t += 100, EventType::Turn, 1);
+    CHECK(m.ui.view() == View::Home);
     CHECK_EQ(m.s.hz, 5905000);
+}
+
+// A scan started elsewhere (the web page or the API) shows the scanning screen from home and from a menu, not from the
+// confirm screen; ending by itself or from the page it goes home, stopped on the radio it shows the results, a long
+// press cancels it.
+TEST(scan_ui_elsewhere) {
+    Sim m;
+    m.signal = {{6070, {48, 21}}, {5900, {41, 17}}};
+    m.ntp(2900, kTue + 13 * kHour + 5 * kMin);
+    m.ev(3000, EventType::Turn, -14);
+    uint32_t t = 3000;
+    // On home; it runs to its end: home.
+    m.startScan(scan::Scope::Band);
+    m.tick(t += 100);
+    CHECK(m.ui.view() == View::Scanning && m.scanState.phase == scan::Phase::Running);
+    m.scanStep(1000);
+    CHECK(m.scanState.phase == scan::Phase::Done);
+    m.tick(t += 100);
+    CHECK(m.ui.view() == View::Home);
+    // On a menu; Back stops it: the results, as for a scan started on the radio.
+    m.ev(t += 100, EventType::Press);
+    CHECK(m.ui.view() == View::List && m.ui.listId() == ListId::Main);
+    m.startScan(scan::Scope::Band);
+    m.tick(t += 100);
+    CHECK(m.ui.view() == View::Scanning && m.ui.depth() == 0);
+    m.scanStep(3);
+    m.ev(t += 100, EventType::Side);
+    m.tick(t += 100);
+    CHECK(m.ui.view() == View::List && m.ui.listId() == ListId::ScanResults);
+    m.ev(t += 100, EventType::Side);
+    CHECK(m.ui.view() == View::Home);
+    // A press stops it: the results.
+    m.startScan(scan::Scope::Band);
+    m.ev(t += 100, EventType::Press);
+    m.tick(t += 100);
+    CHECK(m.ui.view() == View::List && m.ui.listId() == ListId::ScanResults);
+    m.ev(t += 100, EventType::Side);
+    // Stopped from the page: home.
+    m.startScan(scan::Scope::Band);
+    m.tick(t += 100);
+    CHECK(m.ui.view() == View::Scanning);
+    m.scanStep(2);
+    scan::stop(m.scanState);
+    m.tick(t += 100);
+    CHECK(m.ui.view() == View::Home && m.scanState.results.n > 0);
+    // A long press cancels it: home, no results.
+    m.startScan(scan::Scope::Band);
+    m.ev(t += 100, EventType::LongPress);
+    CHECK(m.ui.view() == View::Home && m.scanState.phase == scan::Phase::None);
+    m.tick(t += 100);
+    CHECK(m.ui.view() == View::Home);
+    // On the confirm screen: it stays, and does not open the scanning screen after it.
+    m.ui.confirmInstall(Sim::kBoot + (t += 100));
+    m.startScan(scan::Scope::Band);
+    m.tick(t += 100);
+    CHECK(m.ui.view() == View::Confirm);
+    m.ev(t += 100, EventType::Side);
+    m.tick(t += 100);
+    CHECK(m.ui.view() == View::Home && m.scanState.phase == scan::Phase::Running);
+    m.scanStep(1000);
+    m.tick(t += 100);
+    CHECK(m.ui.view() == View::Home);
+    // A scan started on the radio and stopped from the page: its results.
+    m.ev(t += 100, EventType::Press);
+    m.ev(t += 100, EventType::Turn, -5);
+    m.ev(t += 100, EventType::Press);
+    CHECK(m.ui.listId() == ListId::Seek);
+    m.ev(t += 100, EventType::Turn, 2);  // Scan band
+    m.ev(t += 100, EventType::Press);
+    CHECK(m.ui.view() == View::Scanning && m.scanState.phase == scan::Phase::Running);
+    scan::stop(m.scanState);
+    m.tick(t += 100);
+    CHECK(m.ui.view() == View::List && m.ui.listId() == ListId::ScanResults);
 }

@@ -111,8 +111,8 @@ class Ui {
 public:
     void begin(uint32_t now);
     void event(const Event& e, uint32_t now, const radio::State& s, const Status& st, Output& out);
-    // Time-driven transitions: splash end, menu and confirm timeouts, the end of a guide scan. The splash ending, by
-    // time or by an input, emits Cmd::SplashEnd once.
+    // Time-driven transitions: splash end, menu and confirm timeouts, a guide scan started elsewhere and the end of a
+    // guide scan. The splash ending, by time or by an input, emits Cmd::SplashEnd once.
     void tick(uint32_t now, const radio::State& s, const Status& st, Output& out);
     void render(gfx::Frame& f, uint32_t now, const radio::State& s, const Status& st);
 
@@ -210,6 +210,10 @@ private:
         char name[guide::kStrMax + 1], lang[guide::kStrMax + 1], target[guide::kStrMax + 1];
     } guideEntry_{};
     int scanFrom_ = -1;  // the id of the last scan when Scan band or Scan all was pressed
+    int seenScan_ = -1;  // the id of the scan in the last tick's state, to notice one started elsewhere
+    // At the end of the scan on the scanning screen, its results: it was started or stopped on the radio. A scan
+    // started elsewhere (the web page) and ending by itself or from there goes home.
+    bool scanResults_ = false;
     // The scan the results list was built from (its id and count measured): the names are read once per scan.
     int builtScan_ = -1;
     uint16_t builtDone_ = 0;
