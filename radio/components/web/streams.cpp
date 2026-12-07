@@ -37,7 +37,7 @@ void Streams::push(Out& out) {
     for (int i = 0; i < n; i++) {
         taking[i] = out.writable(fd_[i]);
         failed[i] = false;
-        left[i] = kBudget;
+        left[i] = budget_;
     }
     const int first = turn_;
     turn_ = (turn_ + 1) % kEvents;
@@ -52,7 +52,7 @@ void Streams::push(Out& out) {
                 built = true;
             }
             // The first event of a push always goes, so a stream is never stuck behind one too large.
-            if (size > left[i] && left[i] < kBudget) continue;
+            if (size > left[i] && left[i] < budget_) continue;
             // Short of memory: the event waits for a later push rather than the server task for the heap.
             if (heap::skip(size, out.freeHeap())) continue;
             if (!out.send(fd_[i])) {

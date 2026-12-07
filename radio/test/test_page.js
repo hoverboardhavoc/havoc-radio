@@ -3,7 +3,7 @@
 // fields decoded from the 99.5 MHz bench capture), the Radio, Settings and Screen views by the location hash, the
 // Screen view's PBM reader and drawing, the header clock, the Time card and its controls posting /api/time, and the
 // frequency guide: the Radio view's table, the Settings > Guide card's update against a fake manifest and table, and
-// From file; the event stream's events and its reopening after an error answer or 5 s of silence; the Firmware card's Check for update and its line from GET /api/firmware;
+// From file; GET /api/strings and /api/state tried again after a failure; the event stream's events and its reopening after an error answer or 5 s of silence; the Firmware card's Check for update and its line from GET /api/firmware;
 // the Scan card: starting and cancelling a scan, a refusal's reason, its buttons while one runs, the frequency display following it, the
 // progress line, the result table and a row press tuning.
 //
@@ -22,7 +22,7 @@ assert(lib, 'no <script id="lib"> in the page');
 const ctx = vm.createContext({});
 vm.runInContext(lib[1] + "\n;Object.assign(globalThis, { rdsHtml, showView, clockHtml, timeHtml, ageText, bindTime, " +
   "daysText, guideRows, renderGuide, guideInfoText, sha256, updateGuide, sendGuide, GUIDE_BASE, openEvents, " +
-  "firmwareText, checkFirmware, scanText, renderScan, showScan, freqShown, bindScan, pbm, drawScreen });", ctx);
+  "firmwareText, checkFirmware, getJson, scanText, renderScan, showScan, freqShown, bindScan, pbm, drawScreen });", ctx);
 // The page's other script must at least compile.
 for (const m of page.matchAll(/<script>([\s\S]*?)<\/script>/g)) new vm.Script(m[1]);
 
@@ -259,6 +259,42 @@ async function flow(radio, opts, postOk = true) {
   return { result, log, posts };
 }
 (async () => {
+  // GET /api/strings and /api/state: a failure (no answer, an error status, a body that is not JSON) tried again after
+  // 1 s, up to 10 times.
+  {
+    const saved = ctx.setTimeout;
+    const waits = [];
+    ctx.setTimeout = (fn, ms) => { waits.push(ms); fn(); };
+    const server = answers => {
+      const asked = [];
+      const get = async url => {
+        asked.push(url);
+        const a = answers.length ? answers.shift() : "fail";
+        if (a === "fail") throw new TypeError("Failed to fetch");
+        if (a === "503") return { ok: false, status: 503, json: async () => { throw new Error("busy"); } };
+        if (a === "bad") return { ok: true, status: 200, json: async () => JSON.parse("{\"he") };
+        return { ok: true, status: 200, json: async () => a };
+      };
+      return { get, asked };
+    };
+    let s = server([{ hello: "Hello" }]);
+    eq(JSON.stringify(await ctx.getJson(s.get, "/api/strings")) + "|" + s.asked.length + "|" + waits.length,
+      '{"hello":"Hello"}|1|0', "answered at once: no retry");
+    s = server(["fail", "503", "bad", { hz: 99500000 }]);
+    eq(JSON.stringify(await ctx.getJson(s.get, "/api/state")) + "|" + s.asked.join() + "|" + waits.join(),
+      '{"hz":99500000}|/api/state,/api/state,/api/state,/api/state|1000,1000,1000',
+      "no answer, 503 and a cut body each tried again after 1 s");
+    waits.length = 0;
+    s = server(Array(10).fill("fail").concat([{ ok: 1 }]));
+    eq(JSON.stringify(await ctx.getJson(s.get, "/api/strings")) + "|" + s.asked.length + "|" + waits.length,
+      '{"ok":1}|11|10', "the tenth retry answered");
+    waits.length = 0;
+    s = server(Array(20).fill("503"));
+    let err = null;
+    try { await ctx.getJson(s.get, "/api/strings"); } catch (e) { err = e.message; }
+    eq(err + "|" + s.asked.length + "|" + waits.length, "/api/strings: 503|11|10", "given up after 10 retries");
+    ctx.setTimeout = saved;
+  }
   let r = await flow({ entries: 8780, sha256: tableSha });
   eq(r.result + "|" + r.log.join("|") + "|" + r.posts.length, "uptodate|Up to date|0", "up to date: nothing fetched or posted");
   r = await flow({ entries: 0 });

@@ -470,6 +470,22 @@ function bindTime(el, post) {
   el.def.onclick = () => post('/api/time', { server: '' });
   el.server.onkeydown = e => { if (e.key === 'Enter') el.save.onclick(); };
 }
+// GET url as JSON through `get` (fetch), again 1 s after it fails (no answer, an error status or a body that is not
+// JSON), up to 10 times; rejects with the last failure. A radio short of memory resets connections it cannot answer.
+const GET_RETRIES = 10;
+const GET_RETRY_MS = 1000;
+async function getJson(get, url) {
+  for (let n = 0; ; n++) {
+    try {
+      const r = await get(url);
+      if (!r.ok) throw new Error(`${url}: ${r.status}`);
+      return await r.json();
+    } catch (e) {
+      if (n === GET_RETRIES) throw e;
+    }
+    await new Promise(done => setTimeout(done, GET_RETRY_MS));
+  }
+}
 // The live state from /api/events: the state every 500 ms, the guide ({guide}) and the scan (the scan object) when
 // they change, each given to onState as part of a state. An EventSource reconnects by itself after a dropped
 // connection but closes for good on an error answer, such as 503 when the radio's streams are all taken; a new one
@@ -510,7 +526,7 @@ const radioUtc = () => clockBase.utc == null ? null : clockBase.utc + (Date.now(
 
 const t = k => T[k] || k;
 async function loadStrings() {
-  T = await (await fetch('/api/strings')).json();
+  T = await getJson(fetch, '/api/strings');
   document.querySelectorAll('[data-t]').forEach(e => { e.textContent = t(e.dataset.t); });
   document.querySelectorAll('[data-ph]').forEach(e => { e.placeholder = t(e.dataset.ph); });
   document.documentElement.lang = lang || 'en';
@@ -703,7 +719,7 @@ $('guideFile').onchange = async () => {
 };
 
 async function start() {
-  render(await (await fetch('/api/state')).json());
+  render(await getJson(fetch, '/api/state'));
   loadGuide();
   openEvents(s => { render(s); $('status').textContent = ''; }, () => { $('status').textContent = t('web_offline'); },
     loadFirmware);

@@ -42,17 +42,31 @@ const char* TAG = "web";
 httpd_handle_t s_server;
 const char* s_version = "";
 
+// Makes the socket's close a reset: with linger on and a zero timeout, lwIP frees its unsent data at once instead of
+// keeping it for the retransmissions.
+void resetOnClose(int fd) {
+    const linger off = {1, 0};
+    setsockopt(fd, SOL_SOCKET, SO_LINGER, &off, sizeof off);
+}
+
 // Every response body the server task sends goes through here, whole or as one chunk (data null for a chunked
 // response's end). A send of more than heap::kSmall bytes first waits while the free heap is low (heap_wait.h):
 // each send leaves up to TCP_SND_BUF in flight until the client acknowledges it, and the task goes on to the next
-// request. The event push does not wait; it skips (Streams::push).
+// request. When the heap stays low for the whole wait, nothing is sent: the handler fails and the server closes the
+// connection with a reset. The event push does not wait; it skips (Streams::push).
 esp_err_t respond(httpd_req_t* req, const char* data, size_t len, bool chunk = false) {
     uint32_t waited = 0;
-    for (; heap::wait(len, esp_get_free_heap_size(), waited); waited += heap::kStepMs)
+    heap::Act a;
+    while ((a = heap::act(len, esp_get_free_heap_size(), waited)) == heap::Act::Wait) {
         vTaskDelay(pdMS_TO_TICKS(heap::kStepMs));
-    if (waited >= heap::kMaxWaitMs)
-        ESP_LOGW(TAG, "%u B sent with %u B free after %u ms", static_cast<unsigned>(len),
+        waited += heap::kStepMs;
+    }
+    if (a == heap::Act::Close) {
+        ESP_LOGW(TAG, "%u B not sent with %u B free after %u ms, connection reset", static_cast<unsigned>(len),
                  static_cast<unsigned>(esp_get_free_heap_size()), static_cast<unsigned>(waited));
+        resetOnClose(httpd_req_to_sockfd(req));
+        return ESP_FAIL;
+    }
     return chunk ? httpd_resp_send_chunk(req, data, len) : httpd_resp_send(req, data, len);
 }
 
@@ -552,7 +566,7 @@ esp_err_t delScan(httpd_req_t* req) {
 // ---- server-sent events ----
 
 // The open streams, touched only in the server task: the events handler, the push and the close callback.
-Streams s_streams;
+Streams s_streams{TCP_SND_BUF};
 // A send to a stream waits at most this long; a send that does not finish in that time closes the stream.
 constexpr int kStreamSendTimeoutMs = 200;
 constexpr int kPushIntervalMs = 500;
@@ -563,11 +577,9 @@ bool sendChunk(int fd, const char* data, size_t n) {
     return send(fd, head, h, 0) == h && send(fd, data, n, 0) == static_cast<int>(n) && send(fd, "\r\n", 2, 0) == 2;
 }
 
-// Closes a stream at once. With linger on and a zero timeout, lwIP resets the connection and frees its unsent data
-// instead of keeping it for the retransmissions. The server closes the socket, so its sessions and onClose agree.
+// Closes a stream at once, with a reset. The server closes the socket, so its sessions and onClose agree.
 void dropStream(int fd, void* = nullptr) {
-    const linger off = {1, 0};
-    setsockopt(fd, SOL_SOCKET, SO_LINGER, &off, sizeof off);
+    resetOnClose(fd);
     const esp_err_t r = httpd_sess_trigger_close(s_server, fd);
     ESP_LOGI(TAG, "event stream %d closed%s", fd, r == ESP_OK ? "" : ", close not queued");
 }
@@ -589,12 +601,16 @@ esp_err_t getEvents(httpd_req_t* req) {
     return ESP_OK;
 }
 
-static_assert(Streams::kBudget == TCP_SND_BUF, "a push fills at most a stream's send buffer");
+// The send buffer is one segment (radio/sdkconfig.defaults), under the two lwIP's sanity checks ask for, so radio/
+// CMakeLists.txt turns those checks off; these are the ones that still apply.
+static_assert(TCP_SNDLOWAT < TCP_SND_BUF, "lwIP: TCP_SNDLOWAT under TCP_SND_BUF");
+static_assert(TCP_SNDQUEUELOWAT < TCP_SND_QUEUELEN, "lwIP: TCP_SNDQUEUELOWAT under TCP_SND_QUEUELEN");
+static_assert(TCP_SND_QUEUELEN >= 2 * (TCP_SND_BUF / TCP_MSS), "lwIP: TCP_SND_QUEUELEN at least 2 * TCP_SND_BUF / TCP_MSS");
 
 // The chunk around an event: its length in hex (3 digits under 4 KB) with CRLF, and the CRLF after it.
 constexpr size_t kChunkFraming = 7;
 // An event's text at most, so that with its chunk framing it stays under TCP_SND_BUF.
-constexpr size_t kEventCap = Streams::kBudget - kChunkFraming;
+constexpr size_t kEventCap = TCP_SND_BUF - kChunkFraming;
 static_assert(kEventCap <= kJsonCap, "an event fits the JSON buffer");
 
 // The push's network side: each event built in s_json, sent to a stream only when it can take it now (lwIP calls a
@@ -610,8 +626,8 @@ public:
         return select(fd + 1, nullptr, &w, nullptr, &now) == 1;
     }
     size_t build(uint8_t event) override {
-        // The state is never cut: only control characters in every preset name and the network name take it over
-        // kBudget, and then it goes alone. The guide and the scan leave out the entries and results that do not fit.
+        // The state is never cut: many presets with long RDS texts take it over TCP_SND_BUF, and then it goes
+        // alone. The guide and the scan leave out the entries and results that do not fit.
         j_ = Json(s_json, event == Streams::kState ? kJsonCap : kEventCap);
         if (event == Streams::kState) {
             j_.raw("event: state\ndata: ");

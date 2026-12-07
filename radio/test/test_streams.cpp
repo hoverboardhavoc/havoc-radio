@@ -12,12 +12,15 @@ namespace {
 
 using web::Streams;
 
+// The firmware's send buffer, lwIP's TCP_SND_BUF (radio/sdkconfig.defaults).
+constexpr size_t kBudget = 1460;
+
 // A fake network: the fds whose sends fail and those that cannot take an event now, the size of each event, and
 // every build, send and close in order. A send is recorded as "<fd><event>", the events as s, g and c (scan).
 struct Net : Streams::Out {
     std::vector<int> failing;
     std::vector<int> busy;
-    size_t size[8] = {0, 600, 900, 0, 1200};
+    size_t size[8] = {0, 300, 450, 0, 600};
     std::vector<std::string> sent;
     std::string built;
     std::vector<int> closed;
@@ -70,7 +73,7 @@ void settle(Streams& s) {
 }  // namespace
 
 TEST(streams_register_up_to_three_and_refuse_a_fourth) {
-    Streams s;
+    Streams s{kBudget};
     CHECK_EQ(s.count(), 0);
     CHECK(s.add(54));
     CHECK(s.add(55));
@@ -85,7 +88,7 @@ TEST(streams_register_up_to_three_and_refuse_a_fourth) {
 }
 
 TEST(streams_same_socket_twice_is_one_stream) {
-    Streams s;
+    Streams s{kBudget};
     s.add(54);
     s.add(55);
     CHECK(s.add(54));
@@ -95,7 +98,7 @@ TEST(streams_same_socket_twice_is_one_stream) {
 }
 
 TEST(streams_close_frees_the_slot) {
-    Streams s;
+    Streams s{kBudget};
     s.add(54);
     s.add(55);
     s.add(56);
@@ -109,7 +112,7 @@ TEST(streams_close_frees_the_slot) {
 }
 
 TEST(streams_push_reaches_every_stream_oldest_first) {
-    Streams s;
+    Streams s{kBudget};
     s.add(54);
     s.add(55);
     s.add(56);
@@ -124,7 +127,7 @@ TEST(streams_push_reaches_every_stream_oldest_first) {
 
 TEST(streams_failed_send_closes_once_and_is_never_sent_to_again) {
     for (int bad : {54, 55}) {
-        Streams s;
+        Streams s{kBudget};
         s.add(54);
         s.add(55);
         settle(s);
@@ -146,7 +149,7 @@ TEST(streams_failed_send_closes_once_and_is_never_sent_to_again) {
 }
 
 TEST(streams_a_failed_send_ends_the_push_for_that_stream) {
-    Streams s;
+    Streams s{kBudget};
     s.add(54);
     s.add(55);
     Net n;
@@ -158,7 +161,7 @@ TEST(streams_a_failed_send_ends_the_push_for_that_stream) {
 }
 
 TEST(streams_all_sends_fail) {
-    Streams s;
+    Streams s{kBudget};
     s.add(54);
     s.add(55);
     Net n;
@@ -173,7 +176,7 @@ TEST(streams_all_sends_fail) {
 }
 
 TEST(streams_not_writable_skips_and_closes_at_the_fourth_skip_in_a_row) {
-    Streams s;
+    Streams s{kBudget};
     s.add(54);
     s.add(55);
     Net n;
@@ -199,7 +202,7 @@ TEST(streams_not_writable_skips_and_closes_at_the_fourth_skip_in_a_row) {
 }
 
 TEST(streams_a_sent_event_resets_the_skips) {
-    Streams s;
+    Streams s{kBudget};
     s.add(54);
     Net n;
     for (int round = 0; round < 3; round++) {
@@ -216,7 +219,7 @@ TEST(streams_a_sent_event_resets_the_skips) {
 }
 
 TEST(streams_skips_follow_their_stream) {
-    Streams s;
+    Streams s{kBudget};
     s.add(54);
     s.add(55);
     Net n;
@@ -239,7 +242,7 @@ TEST(streams_skips_follow_their_stream) {
 }
 
 TEST(streams_every_event_is_sent_on_open) {
-    Streams s;
+    Streams s{kBudget};
     s.add(54);
     settle(s);
     CHECK(s.add(55));
@@ -253,7 +256,7 @@ TEST(streams_every_event_is_sent_on_open) {
 }
 
 TEST(streams_a_change_is_pending_until_sent) {
-    Streams s;
+    Streams s{kBudget};
     s.add(54);
     s.add(55);
     settle(s);
@@ -292,14 +295,14 @@ TEST(streams_a_change_is_pending_until_sent) {
 }
 
 TEST(streams_a_push_stays_within_the_send_buffer) {
-    Streams s;
+    Streams s{kBudget};
     s.add(54);
     settle(s);
     Net n;
     // The state and a large scan event do not fit one push together: one goes each push, and neither waits more
     // than kEvents - 1 pushes.
-    n.size[Streams::kState] = 1500;
-    n.size[Streams::kScan] = 2800;
+    n.size[Streams::kState] = 750;
+    n.size[Streams::kScan] = 1400;
     std::string order;
     for (int k = 0; k < 6; k++) {
         n.sent.clear();
@@ -307,14 +310,14 @@ TEST(streams_a_push_stays_within_the_send_buffer) {
         s.push(n);
         size_t bytes = 0;
         for (const auto& e : n.sent) bytes += n.size[e.back() == 's' ? Streams::kState : Streams::kScan];
-        CHECK(bytes <= Streams::kBudget);
+        CHECK(bytes <= kBudget);
         CHECK_EQ(n.sent.size(), 1u);
         order += n.sent[0].back();
     }
     CHECK_STR(order, "sccscc");
     // Small events: all three in one push.
-    n.size[Streams::kState] = 600;
-    n.size[Streams::kScan] = 700;
+    n.size[Streams::kState] = 300;
+    n.size[Streams::kScan] = 400;
     n.sent.clear();
     s.mark(Streams::kAll);
     s.push(n);
@@ -323,14 +326,14 @@ TEST(streams_a_push_stays_within_the_send_buffer) {
 }
 
 TEST(streams_an_event_left_out_stays_pending_for_the_stream_it_did_not_fit) {
-    Streams s;
+    Streams s{kBudget};
     s.add(54);
     settle(s);
     s.add(55);  // new: every event pending
     Net n;
-    n.size[Streams::kState] = 1500;
-    n.size[Streams::kGuide] = 2000;
-    n.size[Streams::kScan] = 1000;
+    n.size[Streams::kState] = 750;
+    n.size[Streams::kGuide] = 1000;
+    n.size[Streams::kScan] = 500;
     s.mark(Streams::kState);
     s.push(n);  // the turn starts at the state
     CHECK_STR(n.joined(), "54s 55s 55c");
@@ -344,11 +347,11 @@ TEST(streams_an_event_left_out_stays_pending_for_the_stream_it_did_not_fit) {
 }
 
 TEST(streams_an_event_over_the_budget_goes_alone_as_the_first_of_a_push) {
-    Streams s;
+    Streams s{kBudget};
     s.add(54);
     settle(s);
     Net n;
-    n.size[Streams::kState] = 3000;
+    n.size[Streams::kState] = 1500;
     s.mark(Streams::kState | Streams::kScan);
     s.push(n);  // the state's turn
     CHECK_STR(n.joined(), "54s");
@@ -361,7 +364,7 @@ TEST(streams_an_event_over_the_budget_goes_alone_as_the_first_of_a_push) {
 }
 
 TEST(streams_short_of_memory_an_event_over_512_bytes_stays_pending_without_a_skip) {
-    Streams s;
+    Streams s{kBudget};
     s.add(54);
     s.add(55);
     settle(s);
@@ -391,18 +394,27 @@ TEST(streams_short_of_memory_an_event_over_512_bytes_stays_pending_without_a_ski
     CHECK_EQ(s.pending(1), 0);
 }
 
-TEST(heap_wait_only_for_sends_over_512_bytes_under_8_kb_for_2_s) {
+TEST(heap_wait_only_for_sends_over_512_bytes_under_8_kb_for_2_s_then_close) {
     using namespace web::heap;
-    CHECK(wait(513, kLow - 1, 0));
-    CHECK(!wait(512, kLow - 1, 0));  // small sends never wait
-    CHECK(!wait(513, kLow, 0));      // 8 KB free is enough
-    CHECK(wait(40000, 0, kMaxWaitMs - kStepMs));
-    CHECK(!wait(40000, 0, kMaxWaitMs));  // after 2 s it sends anyway
-    // Stepping as the sender does: 100 steps of 20 ms with the heap held low, none once it is back.
+    CHECK(act(513, kLow - 1, 0) == Act::Wait);
+    CHECK(act(512, kLow - 1, 0) == Act::Send);  // small sends never wait
+    CHECK(act(512, 0, kMaxWaitMs) == Act::Send);  // nor close
+    CHECK(act(513, kLow, 0) == Act::Send);      // 8 KB free is enough
+    CHECK(act(513, kLow, kMaxWaitMs) == Act::Send);
+    CHECK(act(40000, 0, kMaxWaitMs - kStepMs) == Act::Wait);
+    CHECK(act(40000, 0, kMaxWaitMs) == Act::Close);  // after 2 s the connection is closed, nothing sent
+    // Stepping as the sender does: 100 steps of 20 ms with the heap held low, then the close.
     uint32_t waited = 0;
     int steps = 0;
-    for (; wait(2880, 3000, waited); waited += kStepMs) steps++;
+    Act a;
+    for (; (a = act(1460, 3000, waited)) == Act::Wait; waited += kStepMs) steps++;
     CHECK_EQ(steps, 100);
+    CHECK(a == Act::Close);
+    // Memory back during the wait: the send goes.
+    waited = 0;
+    for (steps = 0; (a = act(1460, steps < 30 ? 3000 : kLow, waited)) == Act::Wait; waited += kStepMs) steps++;
+    CHECK_EQ(steps, 30);
+    CHECK(a == Act::Send);
     CHECK(skip(513, kLow - 1));
     CHECK(!skip(513, kLow));
     CHECK(!skip(512, 0));

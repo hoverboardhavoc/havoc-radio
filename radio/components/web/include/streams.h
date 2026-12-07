@@ -16,9 +16,10 @@ public:
     static constexpr uint8_t kState = 1, kGuide = 2, kScan = 4;
     static constexpr int kEvents = 3;
     static constexpr uint8_t kAll = kState | kGuide | kScan;
-    // The bytes a stream is sent in one push at most, chunk framing included: lwIP's TCP_SND_BUF, so a push fits a
-    // stream's send buffer and a send never waits for an acknowledgement.
-    static constexpr size_t kBudget = 2880;
+    // budget: the bytes a stream is sent in one push at most, chunk framing included. The firmware gives lwIP's
+    // TCP_SND_BUF, so a push fits a stream's send buffer and a send never waits for an acknowledgement.
+    explicit Streams(size_t budget) : budget_(budget) {}
+    size_t budget() const { return budget_; }
 
     // The network side of a push.
     class Out {
@@ -45,7 +46,7 @@ public:
     bool remove(int fd);
     // Makes events pending on every stream, until each is sent to it.
     void mark(uint8_t events);
-    // One push. A writable stream is sent its pending events that fit kBudget together; one that does not fit stays
+    // One push. A writable stream is sent its pending events that fit the budget together; one that does not fit stays
     // pending for a later push. The first event a stream takes in a push goes whatever its size. An event that
     // heap::skip holds back for the free heap stays pending too, without counting as a skip. The events go in turn,
     // starting one further each push, so none waits for more than kEvents pushes. Each event is built once, when the
@@ -58,6 +59,7 @@ public:
     uint8_t pending(int i) const { return pending_[i]; }
 
 private:
+    size_t budget_;
     int fd_[kMax] = {};
     int skips_[kMax] = {};
     uint8_t pending_[kMax] = {};
