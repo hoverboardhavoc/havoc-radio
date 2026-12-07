@@ -137,6 +137,37 @@ TEST(scan_state) {
     CHECK(s.phase == scan::Phase::None && s.results.n == 0);
 }
 
+// The version the web page's scan event follows: it changes with every change to the state, and only then.
+TEST(scan_state_version) {
+    scan::State s;
+    uint32_t v = s.version;
+    const auto changed = [&] {
+        const bool c = s.version != v;
+        v = s.version;
+        return c;
+    };
+    scan::start(s, scan::Scope::Band, 9, 5900, 6200, 6000000, kTue);
+    CHECK(changed());
+    scan::counted(s, 3, 7);
+    CHECK(changed() && s.total == 3 && s.generation == 7);
+    scan::tuning(s, 5900);
+    CHECK(changed() && s.khz == 5900);
+    scan::measured(s, {5900, 20, 3, 1});
+    CHECK(changed());
+    scan::stop(s);
+    CHECK(changed());
+    // Stopped: nothing changes, and the version stays.
+    scan::stop(s);
+    scan::tuning(s, 5910);
+    scan::measured(s, {5910, 30, 4, 2});
+    CHECK(!changed() && s.khz == 5900 && s.done == 1);
+    scan::cancel(s);
+    CHECK(changed());
+    // A new scan after a cancel changes it again, though the state's counts are the same as before.
+    scan::start(s, scan::Scope::Band, 9, 5900, 6200, 6000000, kTue);
+    CHECK(changed());
+}
+
 // The UI: Back and a long press return to the frequency the scan started on, a press on a row and the timeout keep the
 // selected one; the knob does not tune on home while a scan runs.
 TEST(scan_ui_frequencies) {

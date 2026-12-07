@@ -31,6 +31,19 @@ void start(State& s, Scope scope, int band, int32_t loKhz, int32_t hiKhz, int32_
     s.generation = 0;
     s.total = s.done = s.khz = 0;
     s.results.n = 0;
+    s.version++;
+}
+
+void counted(State& s, uint16_t total, uint32_t generation) {
+    s.total = total;
+    s.generation = generation;
+    s.version++;
+}
+
+void tuning(State& s, uint16_t khz) {
+    if (s.phase != Phase::Running) return;
+    s.khz = khz;
+    s.version++;
 }
 
 void measured(State& s, const Result& r) {
@@ -38,15 +51,19 @@ void measured(State& s, const Result& r) {
     s.khz = r.khz;
     s.done++;
     s.results.add(r);
+    s.version++;
 }
 
 void stop(State& s) {
-    if (s.phase == Phase::Running) s.phase = Phase::Done;
+    if (s.phase != Phase::Running) return;
+    s.phase = Phase::Done;
+    s.version++;
 }
 
 void cancel(State& s) {
     s.phase = Phase::None;
     s.results.n = 0;
+    s.version++;
 }
 
 void first(const guide::Source& src, const guide::Info& info, Cursor& c, int32_t loKhz, int32_t hiKhz, int64_t utcMs) {

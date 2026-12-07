@@ -440,12 +440,21 @@ function showScan(el, s, t) {
 function freqShown(s) {
   return s.scan && s.scan.running && s.scan.khz != null ? [String(s.scan.khz), 'kHz'] : [s.freq, s.unit];
 }
+// The radio's reasons for refusing a scan (the answer's `error`) and their strings.
+const SCAN_REFUSALS = { 'no guide': 'no_guide', 'scan running': 'web_scan_running', 'raw mode': 'web_raw_mode',
+  'not in AM, LSB or USB': 'web_not_am', 'not in a band': 'web_not_in_band' };
+// The Scan card's line for an answer to POST or DELETE /api/scan: nothing when accepted, else the refusal's reason,
+// the radio's own text for a reason without a string, or Failed.
+function scanAnswer(r, t) {
+  if (r.status === 200) return '';
+  if (r.error && SCAN_REFUSALS[r.error]) return t(SCAN_REFUSALS[r.error]);
+  return r.error || t('web_failed');
+}
 // The Scan card's buttons: Scan band and Scan all post /api/scan with the scope; the one that started the running scan
-// (`scan()`, the state's) deletes it instead. `send(method, body)` sends the request and resolves to its status;
-// `msg(text)` shows a refusal, no guide (400) or the radio busy, in FM or outside a band (409), and is cleared ('')
-// when the radio accepts.
+// (`scan()`, the state's) deletes it instead. `send(method, body)` sends the request and resolves to {status, error};
+// `msg(text)` shows the answer by scanAnswer, cleared ('') when the radio accepts.
 function bindScan(el, send, msg, t, scan) {
-  const answer = status => msg(status === 200 ? '' : status === 400 ? t('no_guide') : t('web_failed'));
+  const answer = r => msg(scanAnswer(r, t));
   for (const [scope, b] of [['band', el.band], ['all', el.all]]) {
     b.onclick = async () => {
       const sc = scan();
@@ -461,16 +470,32 @@ function bindTime(el, post) {
   el.def.onclick = () => post('/api/time', { server: '' });
   el.server.onkeydown = e => { if (e.key === 'Enter') el.save.onclick(); };
 }
-// The live state from /api/events. An EventSource reconnects by itself after a dropped connection but closes for
-// good on an error answer, such as 503 when the radio's streams are all taken; a new one then opens 5 s later.
+// The live state from /api/events: the state every 500 ms, the guide ({guide}) and the scan (the scan object) when
+// they change, each given to onState as part of a state. An EventSource reconnects by itself after a dropped
+// connection but closes for good on an error answer, such as 503 when the radio's streams are all taken; a new one
+// then opens 5 s later. A stream with no event for 5 s (its reset lost while the radio was out of memory) is closed
+// and a new one opened.
 const EVENTS_RETRY_MS = 5000;
+const EVENTS_SILENT_MS = 5000;
 function openEvents(onState, onOffline, onOpen) {
   const es = new EventSource('/api/events');
+  const again = () => openEvents(onState, onOffline, onOpen);
+  let silent = null;
+  const heard = () => {
+    clearTimeout(silent);
+    silent = setTimeout(() => { es.close(); onOffline(); again(); }, EVENTS_SILENT_MS);
+  };
+  heard();
   if (onOpen) es.onopen = onOpen;
-  es.addEventListener('state', e => onState(JSON.parse(e.data)));
+  const on = (type, toState) => es.addEventListener(type, e => { heard(); onState(toState(JSON.parse(e.data))); });
+  on('state', d => d);
+  on('guide', d => d);
+  on('scan', d => ({ scan: d }));
   es.onerror = () => {
     onOffline();
-    if (es.readyState === EventSource.CLOSED) setTimeout(() => openEvents(onState, onOffline, onOpen), EVENTS_RETRY_MS);
+    if (es.readyState !== EventSource.CLOSED) return;
+    clearTimeout(silent);
+    setTimeout(again, EVENTS_RETRY_MS);
   };
   return es;
 }
@@ -596,9 +621,10 @@ $('join').onclick = () => post('/api/wifi', { ssid: $('ssid').value, password: $
 bindScan({ band: $('scanBand'), all: $('scanAll') }, async (method, body) => {
   try {
     const r = await fetch('/api/scan', { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
-    if (r.ok) render(await r.json());
-    return r.status;
-  } catch (e) { return 0; }
+    const answer = await r.json().catch(() => null);
+    if (r.ok) render({ scan: answer });
+    return { status: r.status, error: answer && answer.error };
+  } catch (e) { return { status: 0 }; }
 }, s => { scanNote = s; $('scanMsg').textContent = s || scanText(st.scan, t); }, t, () => st && st.scan);
 bindTime({ sync: $('timeSync'), server: $('server'), save: $('serverSave'), def: $('serverDefault') }, async (url, body) => {
   $('timeMsg').textContent = '';

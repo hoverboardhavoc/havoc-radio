@@ -19,6 +19,8 @@ Info info();
 const Hits& refresh(int32_t hz, bool am, int64_t utcMs);
 // Runs fn with the last lookup under the lock (the web server). `am` is false in FM.
 void withHits(void (*fn)(const Hits& hits, bool am, void* arg), void* arg);
+// Changes with every lookup refresh() makes: when the frequency, the mode family, the minute or the table changes.
+uint32_t hitsVersion();
 
 // The guide scan's frequencies (scan_core.h), read a step at a time under the lock. scanFirst positions the cursor on
 // the loaded table and gives its generation; false without a table.

@@ -212,8 +212,7 @@ void runScan(const State& s, Applied& a) {
     {
         Lock lock;
         if (s_scan.id != id) return;
-        s_scan.total = total;
-        s_scan.generation = gen;
+        scan::counted(s_scan, total, gen);
     }
     board::ampMute(true);
     si4732::setProperty(si4732::prop::kRxHardMute, 3);
@@ -228,7 +227,7 @@ void runScan(const State& s, Applied& a) {
         if (!guide::scanNext(c, gen, khz, name)) break;
         {
             Lock lock;
-            if (s_scan.id == id) s_scan.khz = khz;
+            if (s_scan.id == id) scan::tuning(s_scan, khz);
         }
         tuneTo(s.mode, khz * 1000, a);
         vTaskDelay(pdMS_TO_TICKS(scan::kSettleMs));
@@ -475,6 +474,11 @@ void stopScan(bool cancel) {
 void scanState(scan::State& out) {
     Lock lock;
     out = s_scan;
+}
+
+uint32_t scanVersion() {
+    Lock lock;
+    return s_scan.version;
 }
 
 void shutdown() {

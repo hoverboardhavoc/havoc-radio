@@ -3,8 +3,8 @@
 // fields decoded from the 99.5 MHz bench capture), the Radio, Settings and Screen views by the location hash, the
 // Screen view's PBM reader and drawing, the header clock, the Time card and its controls posting /api/time, and the
 // frequency guide: the Radio view's table, the Settings > Guide card's update against a fake manifest and table, and
-// From file; the event stream's reopening; the Firmware card's Check for update and its line from GET /api/firmware;
-// the Scan card: starting and cancelling a scan, its buttons while one runs, the frequency display following it, the
+// From file; the event stream's events and its reopening after an error answer or 5 s of silence; the Firmware card's Check for update and its line from GET /api/firmware;
+// the Scan card: starting and cancelling a scan, a refusal's reason, its buttons while one runs, the frequency display following it, the
 // progress line, the result table and a row press tuning.
 //
 //   node test_page.js ROOT
@@ -178,37 +178,61 @@ for (const n of [55, 56, 63, 64, 65]) {
   eq(ctx.sha256(b), crypto.createHash("sha256").update(b).digest("hex"), `SHA-256 of ${n} bytes`);
 }
 
-// The event stream: a dropped connection the EventSource retries itself shows offline and opens nothing new; one it
-// closed for good (an error answer, such as 503 with every stream taken) is opened again 5 s later.
+// The event stream: the state, guide and scan events each rendered as part of a state; a dropped connection the
+// EventSource retries itself shows offline and opens nothing new; one it closed for good (an error answer, such as 503
+// with every stream taken) is opened again 5 s later; one with no event for 5 s is closed and a new one opened.
 {
-  const sources = [], timers = [], states = [];
-  let offline = 0;
+  const sources = [], states = [];
+  let timers = [], offline = 0, nextTimer = 1;
   class FakeEventSource {
-    constructor(url) { this.url = url; this.readyState = FakeEventSource.CONNECTING; this.on = {}; sources.push(this); }
+    constructor(url) {
+      this.url = url; this.readyState = FakeEventSource.CONNECTING; this.on = {}; this.closed = false; sources.push(this);
+    }
     addEventListener(type, fn) { this.on[type] = fn; }
+    close() { this.closed = true; this.readyState = FakeEventSource.CLOSED; }
   }
   Object.assign(FakeEventSource, { CONNECTING: 0, OPEN: 1, CLOSED: 2 });
   ctx.EventSource = FakeEventSource;
-  ctx.setTimeout = (fn, ms) => timers.push([fn, ms]);
-  ctx.openEvents(s => states.push(s.hz), () => offline++);
+  ctx.setTimeout = (fn, ms) => { const id = nextTimer++; timers.push({ id, fn, ms }); return id; };
+  ctx.clearTimeout = id => { timers = timers.filter(x => x.id !== id); };
+  const fire = ms => { const x = timers.find(x => x.ms === ms); timers = timers.filter(y => y !== x); x.fn(); };
+  const pending = () => timers.map(x => x.ms).join();
+  ctx.openEvents(s => states.push(JSON.stringify(s)), () => offline++);
   eq(sources.length + "|" + sources[0].url, "1|/api/events", "one stream opened");
+  eq(pending(), "5000", "the silence watch runs from the open");
   sources[0].on.state({ data: '{"hz":99500000}' });
-  eq(states.join(), "99500000", "a state event rendered");
+  sources[0].on.guide({ data: '{"guide":[{"name":"Channel 292"}]}' });
+  sources[0].on.scan({ data: '{"scope":"all","running":true,"done":3}' });
+  sources[0].on.guide({ data: '{"guide":null}' });
+  eq(states.join("|"), '{"hz":99500000}|{"guide":[{"name":"Channel 292"}]}|{"scan":{"scope":"all","running":true,"done":3}}' +
+    '|{"guide":null}', "the state, guide and scan events rendered as parts of a state");
+  eq(pending(), "5000", "each event restarts the one silence watch");
+  states.length = 0;
   sources[0].readyState = FakeEventSource.CONNECTING;
   sources[0].onerror();
-  eq(offline + "|" + timers.length + "|" + sources.length, "1|0|1", "a dropped connection: offline, the EventSource retries");
+  eq(offline + "|" + pending() + "|" + sources.length, "1|5000|1", "a dropped connection: offline, the EventSource retries");
   sources[0].readyState = FakeEventSource.CLOSED;
   sources[0].onerror();
-  eq(offline + "|" + timers.length + "|" + timers[0][1], "2|1|5000", "closed for good: offline, a new one in 5 s");
+  eq(offline + "|" + pending(), "2|5000", "closed for good: offline, a new one in 5 s and no silence watch");
   eq(sources.length, 1, "nothing opened before the 5 s");
-  timers.shift()[0]();
+  fire(5000);
   eq(sources.length + "|" + sources[1].url, "2|/api/events", "a new stream after 5 s");
   sources[1].on.state({ data: '{"hz":6070000}' });
-  eq(states.join(), "99500000,6070000", "the new stream's state rendered");
+  eq(states.join(), '{"hz":6070000}', "the new stream's state rendered");
   sources[1].readyState = FakeEventSource.CLOSED;
   sources[1].onerror();
-  timers.shift()[0]();
+  fire(5000);
   eq(sources.length, 3, "and again after the next refusal");
+  // An open stream that goes silent: closed and a new one opened at once, once.
+  sources[2].readyState = FakeEventSource.OPEN;
+  sources[2].on.state({ data: '{"hz":6070000}' });
+  eq(pending(), "5000", "one watch on the open stream");
+  fire(5000);
+  eq(sources[2].closed + "|" + offline + "|" + sources.length + "|" + sources[3].url, "true|4|4|/api/events",
+    "5 s without an event: closed, offline, a new stream");
+  eq(pending(), "5000", "the new stream's watch only");
+  sources[3].on.scan({ data: '{"running":false}' });
+  eq(pending(), "5000", "the new stream heard from");
 }
 
 // The update flow against a fake data repository and radio.
@@ -284,7 +308,8 @@ async function flow(radio, opts, postOk = true) {
   const sent = [], msgs = [];
   let status = 200, current = null;
   const buttons = { band: {}, all: {} };
-  ctx.bindScan(buttons, async (method, body) => { sent.push(method + " " + JSON.stringify(body)); return status; },
+  let error;
+  ctx.bindScan(buttons, async (method, body) => { sent.push(method + " " + JSON.stringify(body)); return { status, error }; },
     s => msgs.push(s), t, () => current);
   await buttons.band.onclick();
   await buttons.all.onclick();
@@ -296,11 +321,14 @@ async function flow(radio, opts, postOk = true) {
   await buttons.band.onclick();
   eq(sent.join("|"), 'POST {"scope":"band"}|POST {"scope":"all"}|DELETE undefined|DELETE undefined|POST {"scope":"band"}',
     "Scan band and Scan all start, the running scan's button cancels it, a stopped scan's starts again");
-  status = 409;
-  await buttons.all.onclick();
-  status = 400;
-  await buttons.band.onclick();
-  eq(JSON.stringify(msgs), JSON.stringify(["", "", "", "", "", "Failed", "No guide"]), "accepted, busy or in FM, no guide");
+  // A refusal shows the radio's reason: translated when the page has a string for it, else the radio's text.
+  msgs.length = 0;
+  for ([status, error] of [[409, "scan running"], [409, "raw mode"], [409, "not in AM, LSB or USB"], [409, "not in a band"],
+    [400, "no guide"], [409, "chip busy"], [500, undefined], [0, undefined], [200, undefined]])
+    await buttons.all.onclick();
+  eq(JSON.stringify(msgs), JSON.stringify(["A scan is running", "Raw mode is on", "Only in AM, LSB and USB",
+    "Not in a band", "No guide", "chip busy", "Failed", "Failed", ""]),
+    "each refusal's reason, the radio's text for another, Failed without one, cleared when accepted");
   // The buttons: Cancel on the running scan's, the other disabled; both back once it stops, however it stopped.
   const shown = b => `${b.textContent}${b.disabled ? " (disabled)" : ""}${b.hidden ? " (hidden)" : ""}`;
   const show = (s, what, want) => {

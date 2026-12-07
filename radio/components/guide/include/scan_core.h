@@ -43,11 +43,16 @@ struct State {
     uint16_t total = 0;        // frequencies to measure, once counted
     uint16_t done = 0;         // measured
     uint16_t khz = 0;          // the last frequency tuned, 0 before the first
+    uint32_t version = 0;      // changes with every change to the state, for the web page's scan event
     Results results;
 };
 
 // A new scan: running, with no results.
 void start(State& s, Scope scope, int band, int32_t loKhz, int32_t hiKhz, int32_t returnHz, int64_t utcMs);
+// The frequencies counted, in the table of `generation`.
+void counted(State& s, uint16_t total, uint32_t generation);
+// A frequency being tuned while the scan runs.
+void tuning(State& s, uint16_t khz);
 // A frequency measured while the scan runs.
 void measured(State& s, const Result& r);
 // Stopped with the results so far.

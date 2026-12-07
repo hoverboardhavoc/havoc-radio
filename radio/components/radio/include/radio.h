@@ -37,6 +37,8 @@ ScanStart startScan(scan::Scope scope, int64_t utcMs);
 // Stops the scan running with its results so far, or cancels it with none.
 void stopScan(bool cancel);
 void scanState(scan::State& out);
+// The scan state's version (scan::State::version), without copying it.
+uint32_t scanVersion();
 
 // Signal bars from RSSI, by mode family.
 uint8_t barsFor(uint8_t rssi, bool fm);

@@ -66,6 +66,15 @@ public:
         }
         raw("\"");
     }
+    // The bytes str(s) writes.
+    static size_t strLen(const char* s) {
+        size_t n = 2;
+        for (; *s; s++) {
+            const unsigned char c = static_cast<unsigned char>(*s);
+            n += c == '"' || c == '\\' ? 2 : c < 0x20 ? 6 : 1;
+        }
+        return n;
+    }
     // A 64-bit number, or null when negative; the SDK's printf has no %lld.
     void ms(int64_t v) {
         if (v < 0) return raw("null");
@@ -121,10 +130,12 @@ void guideJson(const guide::Hits& h, bool am, void* arg) {
     Json& j = o->j;
     if (!am) return j.raw("null");
     j.raw("[");
-    // The longest entry: three 64-byte strings, each escaped to at most twice its length, and the fields.
-    constexpr size_t kEntryMax = 3 * 2 * guide::kStrMax + 160;
-    for (int i = 0; i < h.n && j.room() > kEntryMax + o->reserve; i++) {
+    // An entry's fields besides its three strings take at most this many bytes.
+    constexpr size_t kFieldsMax = 112;
+    for (int i = 0; i < h.n; i++) {
         const guide::Hit& e = h.hit[i];
+        if (j.room() < kFieldsMax + Json::strLen(e.name) + Json::strLen(e.lang) + Json::strLen(e.target) + o->reserve)
+            break;
         j.raw("%s{\"name\":", i ? "," : "");
         j.str(e.name);
         j.raw(",\"start\":%u,\"end\":%u,\"days\":%u,\"irregular\":%s,\"language\":", e.e.start, e.e.end,
@@ -158,12 +169,13 @@ void scanJson(Json& j, size_t reserve) {
     else
         j.raw("null");
     j.raw(",\"results\":[");
-    // The longest result: a 64-byte name escaped to at most twice its length, and the fields.
-    constexpr size_t kResultMax = 2 * guide::kStrMax + 64;
+    // A result's fields besides its name take at most this many bytes.
+    constexpr size_t kFieldsMax = 48;
     char name[guide::kStrMax + 1];
-    for (int i = 0; i < sc.results.n && j.room() > kResultMax + reserve; i++) {
+    for (int i = 0; i < sc.results.n; i++) {
         const scan::Result& r = sc.results.r[i];
         guide::stringOf(sc.generation, r.name, name);
+        if (j.room() < kFieldsMax + Json::strLen(name) + reserve) break;
         j.raw("%s{\"khz\":%u,\"rssi\":%u,\"snr\":%u,\"name\":", i ? "," : "", static_cast<unsigned>(r.khz),
               static_cast<unsigned>(r.rssi), static_cast<unsigned>(r.snr));
         j.str(name);
@@ -172,7 +184,17 @@ void scanJson(Json& j, size_t reserve) {
     j.raw("]}");
 }
 
-void stateJson(Json& j, bool full) {
+// What a state carries besides the radio's settings: GET /api/state everything; the setters' answers the guide and the
+// scan; the 500 ms event neither, since the guide and the scan go as their own events.
+enum class Fields { Event, Answer, Full };
+
+// The guide event's and the answers' `guide`: the entries for the tuned frequency, leaving `reserve` bytes.
+void guideField(Json& j, size_t reserve) {
+    GuideOut out{j, reserve};
+    guide::withHits(guideJson, &out);
+}
+
+void stateJson(Json& j, Fields fields) {
     radio::State s;
     radio::snapshot(s);
     const radio::Live live = radio::live();
@@ -217,12 +239,14 @@ void stateJson(Json& j, bool full) {
     j.ms(now.lastSyncMs);
     j.raw(",\"sync\":%s,\"server\":", s.timeSync ? "true" : "false");
     j.str(s.ntpServer);
-    j.raw("},\"scan\":");
-    scanJson(j, 400);
-    j.raw(",\"guide\":");
-    GuideOut out{j, 320};
-    guide::withHits(guideJson, &out);
-    if (full) {
+    j.raw("}");
+    if (fields != Fields::Event) {
+        j.raw(",\"scan\":");
+        scanJson(j, 400);
+        j.raw(",\"guide\":");
+        guideField(j, 320);
+    }
+    if (fields == Fields::Full) {
         j.raw(",\"bands\":[");
         for (int i = 0; i < radio::kBandCount; i++) j.raw("%s\"%s\"", i ? "," : "", radio::kBands[i].name);
         j.raw("]");
@@ -251,13 +275,15 @@ cJSON* body(httpd_req_t* req) {
 constexpr size_t kJsonCap = 4864;
 char* s_json;
 
+esp_err_t busy(httpd_req_t* req) {
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    return httpd_resp_send(req, "busy", 4);
+}
+
 esp_err_t sendState(httpd_req_t* req, bool full) {
-    if (!s_json) {
-        httpd_resp_set_status(req, "503 Service Unavailable");
-        return httpd_resp_send(req, "busy", 4);
-    }
+    if (!s_json) return busy(req);
     Json j(s_json, kJsonCap);
-    stateJson(j, full);
+    stateJson(j, full ? Fields::Full : Fields::Answer);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, j.c_str(), j.size());
 }
@@ -467,7 +493,16 @@ esp_err_t scanFail(httpd_req_t* req, const char* status, const char* error) {
     return httpd_resp_send(req, b, n);
 }
 
-// {"scope": "band" | "all"}: starts a scan, answered with the state; 409 while one runs, in FM or (for the band)
+// The scan object, the answer to POST and DELETE /api/scan.
+esp_err_t sendScan(httpd_req_t* req) {
+    if (!s_json) return busy(req);
+    Json j(s_json, kJsonCap);
+    scanJson(j, 0);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, j.c_str(), j.size());
+}
+
+// {"scope": "band" | "all"}: starts a scan, answered with the scan object; 409 while one runs, in FM or (for the band)
 // outside a band, 400 without a guide.
 esp_err_t postScan(httpd_req_t* req) {
     cJSON* o = body(req);
@@ -478,7 +513,7 @@ esp_err_t postScan(httpd_req_t* req) {
     if (!band && !all) return badRequest(req);
     if (!guide::info().valid) return scanFail(req, "400 Bad Request", "no guide");
     switch (radio::startScan(band ? scan::Scope::Band : scan::Scope::All, clk::now().utcMs)) {
-        case radio::ScanStart::Ok: return sendState(req, false);
+        case radio::ScanStart::Ok: return sendScan(req);
         case radio::ScanStart::Busy: return scanFail(req, "409 Conflict", "scan running");
         case radio::ScanStart::NotAm: return scanFail(req, "409 Conflict", "not in AM, LSB or USB");
         case radio::ScanStart::NoBand: return scanFail(req, "409 Conflict", "not in a band");
@@ -489,7 +524,7 @@ esp_err_t postScan(httpd_req_t* req) {
 // Stops the scan running, with its results so far.
 esp_err_t delScan(httpd_req_t* req) {
     radio::stopScan(false);
-    return sendState(req, false);
+    return sendScan(req);
 }
 
 // ---- server-sent events ----
@@ -532,25 +567,78 @@ esp_err_t getEvents(httpd_req_t* req) {
     return ESP_OK;
 }
 
-// An event goes only to a stream that can take it now: lwIP calls a socket writable once all its earlier data is
-// acknowledged. Otherwise the stream skips this push.
-Streams::Send sendEvent(int fd, void* arg) {
-    const Json* j = static_cast<const Json*>(arg);
-    fd_set writable;
-    FD_ZERO(&writable);
-    FD_SET(fd, &writable);
-    timeval now = {0, 0};
-    if (select(fd + 1, nullptr, &writable, nullptr, &now) != 1) return Streams::Send::Skipped;
-    return sendChunk(fd, j->c_str(), j->size()) ? Streams::Send::Sent : Streams::Send::Failed;
-}
+static_assert(Streams::kBudget == TCP_SND_BUF, "a push fills at most a stream's send buffer");
+
+// The chunk around an event: its length in hex (3 digits under 4 KB) with CRLF, and the CRLF after it.
+constexpr size_t kChunkFraming = 7;
+// An event's text at most, so that with its chunk framing it stays under TCP_SND_BUF.
+constexpr size_t kEventCap = Streams::kBudget - kChunkFraming;
+static_assert(kEventCap <= kJsonCap, "an event fits the JSON buffer");
+
+// The push's network side: each event built in s_json, sent to a stream only when it can take it now (lwIP calls a
+// socket writable once all its earlier data is acknowledged). A stream sent an event counts as used, so the server's
+// LRU purge takes a stalled stream or an idle connection before a live stream.
+class EventOut : public Streams::Out {
+public:
+    bool writable(int fd) override {
+        fd_set w;
+        FD_ZERO(&w);
+        FD_SET(fd, &w);
+        timeval now = {0, 0};
+        return select(fd + 1, nullptr, &w, nullptr, &now) == 1;
+    }
+    size_t build(uint8_t event) override {
+        // The state is never cut: only control characters in every preset name and the network name take it over
+        // kBudget, and then it goes alone. The guide and the scan leave out the entries and results that do not fit.
+        j_ = Json(s_json, event == Streams::kState ? kJsonCap : kEventCap);
+        if (event == Streams::kState) {
+            j_.raw("event: state\ndata: ");
+            stateJson(j_, Fields::Event);
+        } else if (event == Streams::kGuide) {
+            j_.raw("event: guide\ndata: {\"guide\":");
+            guideField(j_, 8);
+            j_.raw("}");
+        } else {
+            j_.raw("event: scan\ndata: ");
+            scanJson(j_, 8);
+        }
+        j_.raw("\n\n");
+        // The largest of each kind since boot, for the bench.
+        size_t& largest = largest_[event >> 1];
+        if (j_.size() > largest) {
+            largest = j_.size();
+            const char* name = event == Streams::kState ? "state" : event == Streams::kGuide ? "guide" : "scan";
+            ESP_LOGI(TAG, "largest %s event: %u B", name, static_cast<unsigned>(largest));
+        }
+        return j_.size() + kChunkFraming;
+    }
+    bool send(int fd) override {
+        if (!sendChunk(fd, j_.c_str(), j_.size())) return false;
+        httpd_sess_update_lru_counter(s_server, fd);
+        return true;
+    }
+    void close(int fd) override { dropStream(fd); }
+
+private:
+    Json j_{s_json, kEventCap};
+    static size_t largest_[3];
+};
+size_t EventOut::largest_[3];
+
+// The tuned frequency's guide entries and the scan as their last push saw them.
+uint32_t s_guideSeen, s_scanSeen;
 
 void pushEvents(void*) {
     if (!s_json || !s_streams.count()) return;
-    Json j(s_json, kJsonCap);
-    j.raw("event: state\ndata: ");
-    stateJson(j, false);
-    j.raw("\n\n");
-    s_streams.push(sendEvent, dropStream, &j);
+    uint8_t changed = Streams::kState;
+    const uint32_t guideNow = guide::hitsVersion(), scanNow = radio::scanVersion();
+    if (guideNow != s_guideSeen) changed |= Streams::kGuide;
+    if (scanNow != s_scanSeen) changed |= Streams::kScan;
+    s_guideSeen = guideNow;
+    s_scanSeen = scanNow;
+    s_streams.mark(changed);
+    EventOut out;
+    s_streams.push(out);
 }
 
 void onClose(httpd_handle_t, int fd) {
@@ -558,7 +646,8 @@ void onClose(httpd_handle_t, int fd) {
     close(fd);
 }
 
-// Twice a second: state with RSSI/SNR to every open event stream, sent from the server task. The push is queued
+// Twice a second: the state with RSSI/SNR to every open event stream, and the guide and the scan when they changed,
+// sent from the server task. The push is queued
 // from this task rather than a timer, so the timer task never waits on lwIP.
 void sseTask(void*) {
     for (;;) {
