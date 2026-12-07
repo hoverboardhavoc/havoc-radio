@@ -19,6 +19,7 @@
 #include "freertos/timers.h"
 #include "gfx.h"
 #include "guide.h"
+#include "heap_wait.h"
 #include "i18n_json.h"
 #include "i18n_strings.h"
 #include "lwip/sockets.h"
@@ -40,6 +41,20 @@ namespace {
 const char* TAG = "web";
 httpd_handle_t s_server;
 const char* s_version = "";
+
+// Every response body the server task sends goes through here, whole or as one chunk (data null for a chunked
+// response's end). A send of more than heap::kSmall bytes first waits while the free heap is low (heap_wait.h):
+// each send leaves up to TCP_SND_BUF in flight until the client acknowledges it, and the task goes on to the next
+// request. The event push does not wait; it skips (Streams::push).
+esp_err_t respond(httpd_req_t* req, const char* data, size_t len, bool chunk = false) {
+    uint32_t waited = 0;
+    for (; heap::wait(len, esp_get_free_heap_size(), waited); waited += heap::kStepMs)
+        vTaskDelay(pdMS_TO_TICKS(heap::kStepMs));
+    if (waited >= heap::kMaxWaitMs)
+        ESP_LOGW(TAG, "%u B sent with %u B free after %u ms", static_cast<unsigned>(len),
+                 static_cast<unsigned>(esp_get_free_heap_size()), static_cast<unsigned>(waited));
+    return chunk ? httpd_resp_send_chunk(req, data, len) : httpd_resp_send(req, data, len);
+}
 
 // ---- JSON output ----
 
@@ -277,7 +292,7 @@ char* s_json;
 
 esp_err_t busy(httpd_req_t* req) {
     httpd_resp_set_status(req, "503 Service Unavailable");
-    return httpd_resp_send(req, "busy", 4);
+    return respond(req, "busy", 4);
 }
 
 esp_err_t sendState(httpd_req_t* req, bool full) {
@@ -285,12 +300,12 @@ esp_err_t sendState(httpd_req_t* req, bool full) {
     Json j(s_json, kJsonCap);
     stateJson(j, full ? Fields::Full : Fields::Answer);
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, j.c_str(), j.size());
+    return respond(req, j.c_str(), j.size());
 }
 
 esp_err_t badRequest(httpd_req_t* req) {
     httpd_resp_set_status(req, "400 Bad Request");
-    return httpd_resp_send(req, "bad request", 11);
+    return respond(req, "bad request", 11);
 }
 
 void apply(radio::Cmd c, int32_t v) {
@@ -310,15 +325,22 @@ const char* text(const cJSON* o, const char* key) {
 
 // ---- handlers ----
 
+// In chunks of one send buffer, so each waits for memory on its own.
 esp_err_t getPage(httpd_req_t* req) {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, page_start, page_end - page_start - 1);
+    constexpr size_t kPiece = TCP_SND_BUF;
+    const size_t len = page_end - page_start - 1;
+    for (size_t at = 0; at < len; at += kPiece) {
+        const size_t n = len - at < kPiece ? len - at : kPiece;
+        if (respond(req, page_start + at, n, true) != ESP_OK) return ESP_FAIL;
+    }
+    return respond(req, nullptr, 0, true);
 }
 
 esp_err_t getState(httpd_req_t* req) { return sendState(req, true); }
 
 bool sendChunk(void* req, const char* data, size_t len) {
-    return httpd_resp_send_chunk(static_cast<httpd_req_t*>(req), data, len) == ESP_OK;
+    return respond(static_cast<httpd_req_t*>(req), data, len, true) == ESP_OK;
 }
 
 esp_err_t getStrings(httpd_req_t* req) {
@@ -326,7 +348,7 @@ esp_err_t getStrings(httpd_req_t* req) {
     radio::snapshot(s);
     httpd_resp_set_type(req, "application/json; charset=utf-8");
     if (!i18n::writeJson(s.lang, sendChunk, req)) return ESP_FAIL;
-    return httpd_resp_send_chunk(req, nullptr, 0);
+    return respond(req, nullptr, 0, true);
 }
 
 // One handler for the simple setters; the URI picks the field.
@@ -425,7 +447,7 @@ esp_err_t getRdsGroups(httpd_req_t* req) {
         std::free(raw);
         std::free(out);
         httpd_resp_set_status(req, "503 Service Unavailable");
-        return httpd_resp_send(req, "busy", 4);
+        return respond(req, "busy", 4);
     }
     const int n = radio::rdsGroups(raw, rds::Ring::kLen);
     size_t len = std::strlen(std::strcpy(out, "{\"groups\":["));
@@ -436,7 +458,7 @@ esp_err_t getRdsGroups(httpd_req_t* req) {
     }
     len += std::sprintf(out + len, "\n]}\n");
     httpd_resp_set_type(req, "application/json");
-    const esp_err_t r = httpd_resp_send(req, out, len);
+    const esp_err_t r = respond(req, out, len);
     std::free(raw);
     std::free(out);
     return r;
@@ -490,7 +512,7 @@ esp_err_t scanFail(httpd_req_t* req, const char* status, const char* error) {
     const int n = snprintf(b, sizeof b, "{\"error\":\"%s\"}", error);
     httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, b, n);
+    return respond(req, b, n);
 }
 
 // The scan object, the answer to POST and DELETE /api/scan.
@@ -499,7 +521,7 @@ esp_err_t sendScan(httpd_req_t* req) {
     Json j(s_json, kJsonCap);
     scanJson(j, 0);
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, j.c_str(), j.size());
+    return respond(req, j.c_str(), j.size());
 }
 
 // {"scope": "band" | "all"}: starts a scan, answered with the scan object; 409 while one runs, in FM or (for the band)
@@ -555,14 +577,14 @@ esp_err_t getEvents(httpd_req_t* req) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
     if (s_streams.full()) {
         httpd_resp_set_status(req, "503 Service Unavailable");
-        return httpd_resp_send(req, "busy", 4);
+        return respond(req, "busy", 4);
     }
     const int fd = httpd_req_to_sockfd(req);
     const timeval wait = {0, kStreamSendTimeoutMs * 1000};
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof wait);
     // The first chunk sends the headers; later events go out as further chunks on the same socket.
     const char hello[] = "retry: 2000\n\n";
-    if (httpd_resp_send_chunk(req, hello, sizeof hello - 1) != ESP_OK) return ESP_FAIL;
+    if (respond(req, hello, sizeof hello - 1, true) != ESP_OK) return ESP_FAIL;
     s_streams.add(fd);
     return ESP_OK;
 }
@@ -618,6 +640,7 @@ public:
         return true;
     }
     void close(int fd) override { dropStream(fd); }
+    uint32_t freeHeap() override { return esp_get_free_heap_size(); }
 
 private:
     Json j_{s_json, kEventCap};
@@ -691,7 +714,7 @@ esp_err_t sendGuide(httpd_req_t* req) {
               static_cast<unsigned>(i.entries), static_cast<unsigned>(i.length), sha, when, last);
     }
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, j.c_str(), j.size());
+    return respond(req, j.c_str(), j.size());
 }
 
 esp_err_t getGuide(httpd_req_t* req) { return sendGuide(req); }
@@ -707,7 +730,7 @@ esp_err_t requestDownload(httpd_req_t* req, download::Request r) {
     const int status = download::requestUpdate(r, ni.saved, body, sizeof body);
     httpd_resp_set_status(req, status == 202 ? "202 Accepted" : "409 Conflict");
     httpd_resp_set_type(req, "application/json");
-    const esp_err_t e = httpd_resp_send(req, body, std::strlen(body));
+    const esp_err_t e = respond(req, body, std::strlen(body));
     if (status == 202) s_restart = true;
     return e;
 }
@@ -717,7 +740,7 @@ esp_err_t postGuideUpdate(httpd_req_t* req) { return requestDownload(req, downlo
 
 esp_err_t guideFail(httpd_req_t* req, const char* why) {
     httpd_resp_set_status(req, "400 Bad Request");
-    return httpd_resp_send(req, why, std::strlen(why));
+    return respond(req, why, std::strlen(why));
 }
 
 // The raw table, at most one slot, with an optional X-Guide-SHA256. It is written to the free slot and checked there;
@@ -773,13 +796,13 @@ esp_err_t getScreen(httpd_req_t* req) {
     uint8_t* frame = reinterpret_cast<uint8_t*>(s_json) + kHeadLen + gfx::kBytes;
     if (!s_json || !ssd1306::lastFrame(frame)) {
         httpd_resp_set_status(req, "503 Service Unavailable");
-        return httpd_resp_send(req, "busy", 4);
+        return respond(req, "busy", 4);
     }
     std::memcpy(s_json, kHead, kHeadLen);
     gfx::pbmRows(frame, reinterpret_cast<uint8_t*>(s_json) + kHeadLen);
     httpd_resp_set_type(req, "image/x-portable-bitmap");
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
-    return httpd_resp_send(req, s_json, kHeadLen + gfx::kBytes);
+    return respond(req, s_json, kHeadLen + gfx::kBytes);
 }
 
 // ---- firmware ----
@@ -796,7 +819,7 @@ esp_err_t getFirmware(httpd_req_t* req) {
     j.str(running ? running->label : "");
     j.raw("%s}", last);
     httpd_resp_set_type(req, "application/json");
-    return httpd_resp_send(req, j.c_str(), j.size());
+    return respond(req, j.c_str(), j.size());
 }
 
 // The same request as Update in Settings > Firmware, without the install prompt.
@@ -809,7 +832,7 @@ constexpr int kConfirmWaitMs = 31000;
 
 esp_err_t otaFail(httpd_req_t* req, const char* status, const char* msg) {
     httpd_resp_set_status(req, status);
-    return httpd_resp_send(req, msg, std::strlen(msg));
+    return respond(req, msg, std::strlen(msg));
 }
 
 esp_err_t postOta(httpd_req_t* req) {
@@ -843,7 +866,7 @@ esp_err_t postOta(httpd_req_t* req) {
     const bool answered = xSemaphoreTake(s_decided, pdMS_TO_TICKS(kConfirmWaitMs)) == pdTRUE;
     if (!answered || !s_install) return otaFail(req, "403 Forbidden", "not confirmed");
     if (esp_ota_set_boot_partition(part) != ESP_OK) return otaFail(req, "500 Internal Server Error", "boot switch failed");
-    httpd_resp_send(req, "installing", 10);
+    respond(req, "installing", 10);
     xTimerStart(xTimerCreate("reboot", pdMS_TO_TICKS(1000), pdFALSE, nullptr, [](TimerHandle_t) { esp_restart(); }), 0);
     return ESP_OK;
 }

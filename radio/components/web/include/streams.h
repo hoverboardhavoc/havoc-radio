@@ -30,6 +30,8 @@ public:
         // Sends the event built last to fd; false when the send fails.
         virtual bool send(int fd) = 0;
         virtual void close(int fd) = 0;
+        // The free heap in bytes, read before each send.
+        virtual uint32_t freeHeap() = 0;
 
     protected:
         ~Out() = default;
@@ -44,9 +46,10 @@ public:
     // Makes events pending on every stream, until each is sent to it.
     void mark(uint8_t events);
     // One push. A writable stream is sent its pending events that fit kBudget together; one that does not fit stays
-    // pending for a later push. The first event a stream takes in a push goes whatever its size. The events go in
-    // turn, starting one further each push, so none waits for more than kEvents pushes. Each event is built once, when
-    // the first stream takes it. A stream whose send fails, or that is not writable kMaxSkips pushes in a row, is
+    // pending for a later push. The first event a stream takes in a push goes whatever its size. An event that
+    // heap::skip holds back for the free heap stays pending too, without counting as a skip. The events go in turn,
+    // starting one further each push, so none waits for more than kEvents pushes. Each event is built once, when the
+    // first stream takes it. A stream whose send fails, or that is not writable kMaxSkips pushes in a row, is
     // forgotten before close is called for it, so no later push reaches it. A writable stream's skip count restarts.
     void push(Out& out);
     int count() const { return n_; }

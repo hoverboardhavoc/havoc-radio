@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "heap_wait.h"
 #include "streams.h"
 #include "test.h"
 
@@ -22,6 +23,7 @@ struct Net : Streams::Out {
     std::vector<int> closed;
     Streams* table = nullptr;  // when set, close also forgets the fd, as the server's close callback does
     uint8_t last = 0;
+    uint32_t heap = 20000;  // the free heap each send sees
 
     static char name(uint8_t e) { return e == Streams::kState ? 's' : e == Streams::kGuide ? 'g' : 'c'; }
     bool writable(int fd) override {
@@ -44,6 +46,7 @@ struct Net : Streams::Out {
         closed.push_back(fd);
         if (table) CHECK(!table->remove(fd));
     }
+    uint32_t freeHeap() override { return heap; }
     // The fds sent to, in order, whatever the event.
     std::vector<int> fds() const {
         std::vector<int> v;
@@ -355,4 +358,52 @@ TEST(streams_an_event_over_the_budget_goes_alone_as_the_first_of_a_push) {
     s.push(n);  // the guide's turn, then the scan's
     CHECK_STR(n.joined(), "54c");
     CHECK_EQ(s.pending(0), Streams::kState);
+}
+
+TEST(streams_short_of_memory_an_event_over_512_bytes_stays_pending_without_a_skip) {
+    Streams s;
+    s.add(54);
+    s.add(55);
+    settle(s);
+    Net n;
+    n.table = &s;
+    n.size[Streams::kState] = 600;
+    n.size[Streams::kScan] = 400;
+    n.heap = web::heap::kLow - 1;
+    // The state waits on both streams; the small scan event goes.
+    for (int k = 0; k < 2 * Streams::kMaxSkips; k++) {
+        n.sent.clear();
+        s.mark(Streams::kState | Streams::kScan);
+        s.push(n);
+        CHECK_STR(n.joined(), "54c 55c");
+        CHECK_EQ(s.pending(0), Streams::kState);
+        CHECK_EQ(s.skips(0), 0);  // never closed for it
+    }
+    CHECK(n.closed.empty());
+    CHECK_EQ(s.count(), 2);
+    // Memory back: the state goes at the next push.
+    n.heap = web::heap::kLow;
+    n.sent.clear();
+    s.mark(Streams::kState);
+    s.push(n);
+    CHECK_STR(n.joined(), "54s 55s");
+    CHECK_EQ(s.pending(0), 0);
+    CHECK_EQ(s.pending(1), 0);
+}
+
+TEST(heap_wait_only_for_sends_over_512_bytes_under_8_kb_for_2_s) {
+    using namespace web::heap;
+    CHECK(wait(513, kLow - 1, 0));
+    CHECK(!wait(512, kLow - 1, 0));  // small sends never wait
+    CHECK(!wait(513, kLow, 0));      // 8 KB free is enough
+    CHECK(wait(40000, 0, kMaxWaitMs - kStepMs));
+    CHECK(!wait(40000, 0, kMaxWaitMs));  // after 2 s it sends anyway
+    // Stepping as the sender does: 100 steps of 20 ms with the heap held low, none once it is back.
+    uint32_t waited = 0;
+    int steps = 0;
+    for (; wait(2880, 3000, waited); waited += kStepMs) steps++;
+    CHECK_EQ(steps, 100);
+    CHECK(skip(513, kLow - 1));
+    CHECK(!skip(513, kLow));
+    CHECK(!skip(512, 0));
 }

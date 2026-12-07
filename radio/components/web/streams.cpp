@@ -1,5 +1,7 @@
 #include "streams.h"
 
+#include "heap_wait.h"
+
 namespace web {
 
 bool Streams::add(int fd) {
@@ -51,6 +53,8 @@ void Streams::push(Out& out) {
             }
             // The first event of a push always goes, so a stream is never stuck behind one too large.
             if (size > left[i] && left[i] < kBudget) continue;
+            // Short of memory: the event waits for a later push rather than the server task for the heap.
+            if (heap::skip(size, out.freeHeap())) continue;
             if (!out.send(fd_[i])) {
                 failed[i] = true;
                 continue;
