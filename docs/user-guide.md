@@ -744,13 +744,14 @@ The Radio view:
 - In AM, LSB and USB, the frequency section lists the frequency guide's entries within 1 kHz, as on the K-Radio's
   Station screen: time, days, name, language and target, with the entries on air highlighted.
 - In AM, LSB and USB, the `Scan` section starts a [scan](#scan) with `Scan band` (inside a named band) or `Scan all`.
-  While it runs, the section shows its progress, for example `Scanning 49m 23/58`, and `Stop` ends it with the
-  results so far. Afterwards it shows the last scan with its count. The results are listed strongest first with
+  While it runs, the section shows its progress, for example `Scanning 49m 23/58`, the frequency section shows the
+  frequency being measured, and the button that started it reads `Cancel` and ends it with the results so far; the
+  other button is disabled. Afterwards it shows the last scan with its count. The results are listed strongest first with
   their frequency, name, RSSI and signal-to-noise ratio; a press on a row tunes the K-Radio to it. A scan started from
   the page runs the same way as one started on the K-Radio, which shows nothing new on its screen; the wheel does not
   tune while it runs. `POST http://radio.local/api/scan` with `{"scope": "band"}` or `{"scope": "all"}` starts one
   (409 while one runs, in FM or outside a band; 400 without a guide), `DELETE /api/scan` stops it, and
-  `GET /api/state` includes it as `scan`.
+  `GET /api/state` includes it as `scan`, with the frequency being measured as `khz` while it runs.
 - The `-` and `+` buttons tune by the step. A frequency typed into the box (in MHz on FM, in kHz otherwise) tunes the
   K-Radio when `Tune` is pressed.
 - Menus pick the band, mode, step and bandwidth. A slider sets the volume. A tick box mutes the K-Radio.

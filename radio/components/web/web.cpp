@@ -138,8 +138,8 @@ void guideJson(const guide::Hits& h, bool am, void* arg) {
 }
 
 // The guide scan: null before the first since power-up, else its scope, the band scanned (null for Scan all), whether
-// it runs, the counts and the results strongest first with their names. A result that would not leave `reserve` bytes
-// for the rest of the state is left out.
+// it runs, the counts, the frequency being measured while it runs, and the results strongest first with their names.
+// A result that would not leave `reserve` bytes for the rest of the state is left out.
 void scanJson(Json& j, size_t reserve) {
     scan::State sc;
     radio::scanState(sc);
@@ -149,8 +149,15 @@ void scanJson(Json& j, size_t reserve) {
         j.str(radio::kBands[sc.band].name);
     else
         j.raw("null");
-    j.raw(",\"running\":%s,\"done\":%u,\"total\":%u,\"results\":[", sc.phase == scan::Phase::Running ? "true" : "false",
+    const bool running = sc.phase == scan::Phase::Running;
+    j.raw(",\"running\":%s,\"done\":%u,\"total\":%u,\"khz\":", running ? "true" : "false",
           static_cast<unsigned>(sc.done), static_cast<unsigned>(sc.total));
+    // The frequency being measured, as the scanning screen shows it: none before the first or once stopped.
+    if (running && sc.khz)
+        j.raw("%u", static_cast<unsigned>(sc.khz));
+    else
+        j.raw("null");
+    j.raw(",\"results\":[");
     // The longest result: a 64-byte name escaped to at most twice its length, and the fields.
     constexpr size_t kResultMax = 2 * guide::kStrMax + 64;
     char name[guide::kStrMax + 1];

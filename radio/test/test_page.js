@@ -4,7 +4,8 @@
 // Screen view's PBM reader and drawing, the header clock, the Time card and its controls posting /api/time, and the
 // frequency guide: the Radio view's table, the Settings > Guide card's update against a fake manifest and table, and
 // From file; the event stream's reopening; the Firmware card's Check for update and its line from GET /api/firmware;
-// the Scan card: starting and stopping a scan, the progress line, the result table and a row press tuning.
+// the Scan card: starting and cancelling a scan, its buttons while one runs, the frequency display following it, the
+// progress line, the result table and a row press tuning.
 //
 //   node test_page.js ROOT
 "use strict";
@@ -21,7 +22,7 @@ assert(lib, 'no <script id="lib"> in the page');
 const ctx = vm.createContext({});
 vm.runInContext(lib[1] + "\n;Object.assign(globalThis, { rdsHtml, showView, clockHtml, timeHtml, ageText, bindTime, " +
   "daysText, guideRows, renderGuide, guideInfoText, sha256, updateGuide, sendGuide, GUIDE_BASE, openEvents, " +
-  "firmwareText, checkFirmware, scanText, renderScan, bindScan, pbm, drawScreen });", ctx);
+  "firmwareText, checkFirmware, scanText, renderScan, showScan, freqShown, bindScan, pbm, drawScreen });", ctx);
 // The page's other script must at least compile.
 for (const m of page.matchAll(/<script>([\s\S]*?)<\/script>/g)) new vm.Script(m[1]);
 
@@ -278,21 +279,50 @@ async function flow(radio, opts, postOk = true) {
   eq(await ctx.checkFirmware(answer(409), t), "No network", "409: no network configured");
   eq(await ctx.checkFirmware(answer(500), t), "Failed", "another status");
   eq(await ctx.checkFirmware(async () => { throw new TypeError("Failed to fetch"); }, t), "No connection", "no connection");
-  // The Scan card: Scan band, Scan all and Stop send /api/scan; a refusal is shown, an accepted request clears it.
+  // The Scan card: Scan band and Scan all post /api/scan; the button of the running scan deletes it. A refusal is
+  // shown, an accepted request clears it.
   const sent = [], msgs = [];
-  let status = 200;
-  const buttons = { band: {}, all: {}, stop: {} };
+  let status = 200, current = null;
+  const buttons = { band: {}, all: {} };
   ctx.bindScan(buttons, async (method, body) => { sent.push(method + " " + JSON.stringify(body)); return status; },
-    s => msgs.push(s), t);
+    s => msgs.push(s), t, () => current);
   await buttons.band.onclick();
   await buttons.all.onclick();
-  await buttons.stop.onclick();
-  eq(sent.join("|"), 'POST {"scope":"band"}|POST {"scope":"all"}|DELETE undefined', "Scan band, Scan all and Stop");
+  current = { scope: "all", running: true };
+  await buttons.all.onclick();
+  current = { scope: "band", running: true };
+  await buttons.band.onclick();
+  current = { scope: "band", running: false };
+  await buttons.band.onclick();
+  eq(sent.join("|"), 'POST {"scope":"band"}|POST {"scope":"all"}|DELETE undefined|DELETE undefined|POST {"scope":"band"}',
+    "Scan band and Scan all start, the running scan's button cancels it, a stopped scan's starts again");
   status = 409;
   await buttons.all.onclick();
   status = 400;
   await buttons.band.onclick();
-  eq(JSON.stringify(msgs), JSON.stringify(["", "", "", "Failed", "No guide"]), "accepted, busy or in FM, no guide");
+  eq(JSON.stringify(msgs), JSON.stringify(["", "", "", "", "", "Failed", "No guide"]), "accepted, busy or in FM, no guide");
+  // The buttons: Cancel on the running scan's, the other disabled; both back once it stops, however it stopped.
+  const shown = b => `${b.textContent}${b.disabled ? " (disabled)" : ""}${b.hidden ? " (hidden)" : ""}`;
+  const show = (s, what, want) => {
+    const el = { band: {}, all: {} };
+    ctx.showScan(el, s, t);
+    eq(`${shown(el.band)}|${shown(el.all)}`, want, what);
+  };
+  const inBand = { bands: ["MW", "49m"], band: "49m" };
+  show({ ...inBand, scan: null }, "no scan since power-up", "Scan band|Scan all");
+  show({ ...inBand, scan: { scope: "band", running: true } }, "Scan band runs", "Cancel|Scan all (disabled)");
+  show({ ...inBand, scan: { scope: "all", running: true } }, "Scan all runs", "Scan band (disabled)|Cancel");
+  show({ ...inBand, scan: { scope: "all", running: false } }, "stopped", "Scan band|Scan all");
+  show({ bands: ["MW", "49m"], band: "", scan: { scope: "all", running: true } }, "Scan all runs outside a band",
+    "Scan band (disabled) (hidden)|Cancel");
+  // The frequency display: the frequency being measured while a scan runs, the tuned one before its first and after.
+  const tunedAt = { freq: "6000", unit: "kHz" };
+  eq(ctx.freqShown({ ...tunedAt, scan: null }).join(" "), "6000 kHz", "no scan");
+  eq(ctx.freqShown({ ...tunedAt, scan: { running: true, khz: null } }).join(" "), "6000 kHz", "before the first");
+  eq(ctx.freqShown({ ...tunedAt, scan: { running: true, khz: 5915 } }).join(" "), "5915 kHz", "measuring 5915 kHz");
+  eq(ctx.freqShown({ freq: "7100.0", unit: "kHz", scan: { running: true, khz: 7085 } }).join(" "), "7085 kHz",
+    "measuring in SSB");
+  eq(ctx.freqShown({ ...tunedAt, scan: { running: false, khz: null } }).join(" "), "6000 kHz", "stopped");
   // The line: progress while a scan runs, the last scan after it, Nothing heard without results.
   const results = [{ khz: 6070, rssi: 48, snr: 21, name: "Channel 292" },
     { khz: 5895, rssi: 41, snr: 17, name: "<b>Radio</b> & Co" }];
